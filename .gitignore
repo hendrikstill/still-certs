@@ -1,3 +1,4 @@
 /still-certs
 *.db
 *.db-*
+.scratch/

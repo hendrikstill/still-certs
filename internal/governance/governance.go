@@ -21,6 +21,7 @@ import (
 	"github.com/hendrikstill/still-certs/internal/ca"
 	"github.com/hendrikstill/still-certs/internal/clock"
 	"github.com/hendrikstill/still-certs/internal/identity"
+	"github.com/hendrikstill/still-certs/internal/paging"
 	"github.com/hendrikstill/still-certs/internal/policy"
 	"github.com/hendrikstill/still-certs/internal/seal"
 	"github.com/hendrikstill/still-certs/internal/store"
@@ -202,6 +203,9 @@ func (s *Service) AssignZone(ctx context.Context, p identity.Principal, name, te
 	}
 	z := Zone{Name: n, Team: team}
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := activeTeam(ctx, tx, team); err != nil {
+			return err
+		}
 		var owner string
 		switch err := tx.QueryRowContext(ctx, `SELECT team FROM zones WHERE name = ?`, n).Scan(&owner); {
 		case err == nil:
@@ -261,15 +265,17 @@ type Grant struct {
 	DecidedBy   string     `json:"decidedBy,omitempty"`
 	Comment     string     `json:"comment,omitempty"`
 	CreatedAt   time.Time  `json:"createdAt"`
+	DecidedAt   *time.Time `json:"decidedAt,omitempty"`
 	ApprovedAt  *time.Time `json:"approvedAt,omitempty"`
 	ExpiresAt   *time.Time `json:"expiresAt,omitempty"`
+	RevokedAt   *time.Time `json:"revokedAt,omitempty"`
 	// CommonName and Organization form the Certificate Subject; every name is also a SAN.
 	CommonName   string      `json:"commonName"`
 	Organization string      `json:"organization,omitempty"`
 	Contacts     []string    `json:"contacts"`
 	Tickets      []TicketRef `json:"tickets"`
-	// Reason is the requester's justification shown to Approvers.
-	Reason string `json:"reason,omitempty"`
+	// Justification is why the requester needs the Grant, shown to Approvers.
+	Justification string `json:"justification,omitempty"`
 }
 
 // TicketRef is a ticket key with its deep link into the configured ticket system.
@@ -289,14 +295,14 @@ func (s *Service) ticketRefs(keys []string) []TicketRef {
 func (g Grant) active() bool { return g.Status == GrantApproved }
 
 type GrantRequest struct {
-	Team         string   `json:"team"`
-	Names        []string `json:"names"`
-	Profile      string   `json:"profile"`
-	CommonName   string   `json:"commonName,omitempty"`
-	Organization string   `json:"organization,omitempty"`
-	Contacts     []string `json:"contacts"`
-	Tickets      []string `json:"tickets,omitempty"`
-	Reason       string   `json:"reason,omitempty"`
+	Team          string   `json:"team"`
+	Names         []string `json:"names"`
+	Profile       string   `json:"profile"`
+	CommonName    string   `json:"commonName,omitempty"`
+	Organization  string   `json:"organization,omitempty"`
+	Contacts      []string `json:"contacts"`
+	Tickets       []string `json:"tickets,omitempty"`
+	Justification string   `json:"justification,omitempty"`
 }
 
 func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req GrantRequest) (Grant, error) {
@@ -330,7 +336,7 @@ func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req Gr
 	}
 	now := s.clock.Now()
 	g := Grant{ID: newID("grt_"), Team: req.Team, Names: names, Profile: req.Profile, Status: GrantPending, RequestedBy: p.Subject, CreatedAt: now.UTC(),
-		CommonName: cn, Organization: strings.TrimSpace(req.Organization), Contacts: contacts, Tickets: s.ticketRefs(keys), Reason: strings.TrimSpace(req.Reason)}
+		CommonName: cn, Organization: strings.TrimSpace(req.Organization), Contacts: contacts, Tickets: s.ticketRefs(keys), Justification: strings.TrimSpace(req.Justification)}
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		prof, err := loadProfile(ctx, tx, req.Profile)
 		if KindOf(err) == KindNotFound {
@@ -362,8 +368,8 @@ func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req Gr
 		namesJSON, _ := json.Marshal(names)
 		contactsJSON, _ := json.Marshal(contacts)
 		ticketsJSON, _ := json.Marshal(keys)
-		if _, err := tx.ExecContext(ctx, `INSERT INTO grants (id, team, names, profile, status, requested_by, created_at, common_name, organization, contacts, tickets, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			g.ID, g.Team, string(namesJSON), g.Profile, g.Status, g.RequestedBy, unix(now), g.CommonName, g.Organization, string(contactsJSON), string(ticketsJSON), g.Reason); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO grants (id, team, names, profile, status, requested_by, created_at, common_name, organization, contacts, tickets, justification) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			g.ID, g.Team, string(namesJSON), g.Profile, g.Status, g.RequestedBy, unix(now), g.CommonName, g.Organization, string(contactsJSON), string(ticketsJSON), g.Justification); err != nil {
 			return err
 		}
 		return s.audit.Append(ctx, tx, userActor(p), "grant.requested", "grant:"+g.ID, req)
@@ -388,16 +394,14 @@ func commonName(requested string, names []string) (string, error) {
 	return cn, nil
 }
 
-func (s *Service) loadGrant(ctx context.Context, db store.DBTX, id string) (Grant, error) {
+const grantColumns = `id, team, names, profile, status, requested_by, decided_by, comment, created_at, approved_at, expires_at, common_name, organization, contacts, tickets, justification, decided_at, revoked_at`
+
+func (s *Service) scanGrant(row scanner) (Grant, error) {
 	var g Grant
 	var names, contacts, tickets string
 	var created int64
-	var approved, expires sql.NullInt64
-	err := db.QueryRowContext(ctx, `SELECT id, team, names, profile, status, requested_by, decided_by, comment, created_at, approved_at, expires_at, common_name, organization, contacts, tickets, reason FROM grants WHERE id = ?`, id).
-		Scan(&g.ID, &g.Team, &names, &g.Profile, &g.Status, &g.RequestedBy, &g.DecidedBy, &g.Comment, &created, &approved, &expires, &g.CommonName, &g.Organization, &contacts, &tickets, &g.Reason)
-	if err == sql.ErrNoRows {
-		return g, errf(KindNotFound, "grant %q not found", id)
-	}
+	var approved, expires, decided, revoked sql.NullInt64
+	err := row.Scan(&g.ID, &g.Team, &names, &g.Profile, &g.Status, &g.RequestedBy, &g.DecidedBy, &g.Comment, &created, &approved, &expires, &g.CommonName, &g.Organization, &contacts, &tickets, &g.Justification, &decided, &revoked)
 	if err != nil {
 		return g, err
 	}
@@ -408,11 +412,19 @@ func (s *Service) loadGrant(ctx context.Context, db store.DBTX, id string) (Gran
 	json.Unmarshal([]byte(tickets), &keys)
 	g.Tickets = s.ticketRefs(keys)
 	g.CreatedAt = time.Unix(0, created).UTC()
-	g.ApprovedAt, g.ExpiresAt = fromUnix(approved), fromUnix(expires)
+	g.ApprovedAt, g.ExpiresAt, g.DecidedAt, g.RevokedAt = fromUnix(approved), fromUnix(expires), fromUnix(decided), fromUnix(revoked)
 	if g.Status == GrantApproved && g.ExpiresAt != nil && !s.clock.Now().Before(*g.ExpiresAt) {
 		g.Status = GrantExpired
 	}
 	return g, nil
+}
+
+func (s *Service) loadGrant(ctx context.Context, db store.DBTX, id string) (Grant, error) {
+	g, err := s.scanGrant(db.QueryRowContext(ctx, `SELECT `+grantColumns+` FROM grants WHERE id = ?`, id))
+	if err == sql.ErrNoRows {
+		return g, errf(KindNotFound, "grant %q not found", id)
+	}
+	return g, err
 }
 
 func (s *Service) GetGrant(ctx context.Context, p identity.Principal, id string) (Grant, error) {
@@ -426,36 +438,42 @@ func (s *Service) GetGrant(ctx context.Context, p identity.Principal, id string)
 	return g, nil
 }
 
-// ListGrants returns the Grants the principal may read, newest first, optionally filtered by status.
-func (s *Service) ListGrants(ctx context.Context, p identity.Principal, status string) ([]Grant, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM grants ORDER BY created_at DESC, id`)
+type GrantFilter struct {
+	Status string
+	Team   string
+}
+
+// ListGrants returns a page of the Grants the principal may read, newest first.
+func (s *Service) ListGrants(ctx context.Context, p identity.Principal, f GrantFilter, page paging.Request) (paging.Page[Grant], error) {
+	var w where
+	w.readableTeams(p, "team")
+	w.addIf(f.Team, "team = ?")
+	now := unix(s.clock.Now())
+	switch f.Status {
+	case "":
+	case GrantApproved:
+		w.add("status = ? AND (expires_at IS NULL OR expires_at > ?)", GrantApproved, now)
+	case GrantExpired:
+		w.add("status = ? AND expires_at <= ?", GrantApproved, now)
+	default:
+		w.add("status = ?", f.Status)
+	}
+	cond, args, tail := page.SQL("created_at", "id")
+	w.add(cond, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+grantColumns+` FROM grants`+w.String()+tail, w.args...)
 	if err != nil {
-		return nil, err
+		return paging.Page[Grant]{}, err
 	}
-	var ids []string
+	defer rows.Close()
+	var out []Grant
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	out := []Grant{}
-	for _, id := range ids {
-		g, err := s.loadGrant(ctx, s.db, id)
+		g, err := s.scanGrant(rows)
 		if err != nil {
-			return nil, err
+			return paging.Page[Grant]{}, err
 		}
-		if canRead(p, g.Team) && (status == "" || g.Status == status) {
-			out = append(out, g)
-		}
+		out = append(out, g)
 	}
-	return out, nil
+	return paging.Finish(page, out, func(g Grant) paging.Key { return paging.Key{K: unix(g.CreatedAt), ID: g.ID} }), rows.Err()
 }
 
 type Decision struct {
@@ -487,7 +505,7 @@ func (s *Service) decide(ctx context.Context, p identity.Principal, id string, d
 			return errf(KindForbidden, "you cannot decide on a Grant you requested")
 		}
 		now := s.clock.Now().UTC()
-		g.DecidedBy, g.Comment = p.Subject, d.Comment
+		g.DecidedBy, g.Comment, g.DecidedAt = p.Subject, d.Comment, &now
 		action := "grant.rejected"
 		if approve {
 			prof, err := loadProfile(ctx, tx, g.Profile)
@@ -496,14 +514,14 @@ func (s *Service) decide(ctx context.Context, p identity.Principal, id string, d
 			}
 			exp := now.Add(time.Duration(prof.GrantLifetime))
 			g.Status, g.ApprovedAt, g.ExpiresAt, action = GrantApproved, &now, &exp, "grant.approved"
-			_, err = tx.ExecContext(ctx, `UPDATE grants SET status = ?, decided_by = ?, comment = ?, approved_at = ?, expires_at = ? WHERE id = ?`,
-				g.Status, g.DecidedBy, g.Comment, unix(now), unix(exp), g.ID)
+			_, err = tx.ExecContext(ctx, `UPDATE grants SET status = ?, decided_by = ?, comment = ?, decided_at = ?, approved_at = ?, expires_at = ? WHERE id = ?`,
+				g.Status, g.DecidedBy, g.Comment, unix(now), unix(now), unix(exp), g.ID)
 			if err != nil {
 				return err
 			}
 		} else {
 			g.Status = GrantRejected
-			if _, err := tx.ExecContext(ctx, `UPDATE grants SET status = ?, decided_by = ?, comment = ? WHERE id = ?`, g.Status, g.DecidedBy, g.Comment, g.ID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE grants SET status = ?, decided_by = ?, comment = ?, decided_at = ? WHERE id = ?`, g.Status, g.DecidedBy, g.Comment, unix(now), g.ID); err != nil {
 				return err
 			}
 		}
@@ -518,21 +536,26 @@ type GrantRevocation struct {
 }
 
 // RevokeGrant always deactivates the Grant's ACME Accounts; revoking its Certificates is optional.
+// IT-Security may revoke any Grant, a Team Admin the Grants of their Team.
 func (s *Service) RevokeGrant(ctx context.Context, p identity.Principal, id string, r GrantRevocation) (Grant, error) {
-	if !p.Approver {
-		return Grant{}, errf(KindForbidden, "only IT-Security may revoke Grants")
-	}
 	var g Grant
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		var err error
 		if g, err = s.loadGrant(ctx, tx, id); err != nil {
 			return err
 		}
+		switch {
+		case !canRead(p, g.Team):
+			return errf(KindNotFound, "grant %q not found", id)
+		case !p.Approver && !p.TeamAdminOf(g.Team):
+			return errf(KindForbidden, "only IT-Security and the Team's Team Admins may revoke Grants")
+		}
 		if g.Status != GrantApproved && g.Status != GrantExpired {
 			return errf(KindConflict, "grant is %s and cannot be revoked", g.Status)
 		}
-		g.Status = GrantRevoked
-		if _, err := tx.ExecContext(ctx, `UPDATE grants SET status = ? WHERE id = ?`, g.Status, g.ID); err != nil {
+		now := s.clock.Now().UTC()
+		g.Status, g.RevokedAt = GrantRevoked, &now
+		if _, err := tx.ExecContext(ctx, `UPDATE grants SET status = ?, revoked_at = ? WHERE id = ?`, g.Status, unix(now), g.ID); err != nil {
 			return err
 		}
 		accounts, err := idsWhere(ctx, tx, `SELECT id FROM acme_accounts WHERE grant_id = ? AND status != ?`, g.ID, AccountDeactivated)
@@ -548,23 +571,39 @@ func (s *Service) RevokeGrant(ctx context.Context, p identity.Principal, id stri
 			}
 		}
 		if r.RevokeCertificates {
-			serials, err := idsWhere(ctx, tx, `SELECT serial FROM certificates WHERE grant_id = ? AND revoked_at IS NULL`, g.ID)
-			if err != nil {
+			if err := s.revokeAll(ctx, tx, userActor(p), "grant revoked", `grant_id = ?`, g.ID); err != nil {
 				return err
-			}
-			for _, serial := range serials {
-				if _, err := tx.ExecContext(ctx, `UPDATE certificates SET revoked_at = ?, reason = ? WHERE serial = ?`,
-					unix(s.clock.Now()), reasonCessationOfOperation, serial); err != nil {
-					return err
-				}
-				if err := s.audit.Append(ctx, tx, userActor(p), "certificate.revoked", "certificate:"+serial, map[string]any{"reason": reasonCessationOfOperation, "cause": "grant revoked"}); err != nil {
-					return err
-				}
 			}
 		}
 		return s.audit.Append(ctx, tx, userActor(p), "grant.revoked", "grant:"+g.ID, r)
 	})
 	return g, err
+}
+
+// GrantActivity returns a page of the audit events about a Grant and its Certificates, newest first.
+func (s *Service) GrantActivity(ctx context.Context, p identity.Principal, id string, page paging.Request) (paging.Page[audit.Event], error) {
+	if _, err := s.GetGrant(ctx, p, id); err != nil {
+		return paging.Page[audit.Event]{}, err
+	}
+	return s.audit.List(ctx, page, `subject = ? OR subject IN (SELECT 'certificate:' || serial FROM certificates WHERE grant_id = ?)`, "grant:"+id, id)
+}
+
+// revokeAll revokes the unrevoked Certificates matching cond for cessation of operation.
+func (s *Service) revokeAll(ctx context.Context, tx store.DBTX, actor, cause, cond string, args ...any) error {
+	serials, err := idsWhere(ctx, tx, `SELECT serial FROM certificates WHERE revoked_at IS NULL AND `+cond, args...)
+	if err != nil {
+		return err
+	}
+	for _, serial := range serials {
+		if _, err := tx.ExecContext(ctx, `UPDATE certificates SET revoked_at = ?, reason = ? WHERE serial = ?`,
+			unix(s.clock.Now()), reasonCessationOfOperation, serial); err != nil {
+			return err
+		}
+		if err := s.audit.Append(ctx, tx, actor, "certificate.revoked", "certificate:"+serial, map[string]any{"reason": reasonCessationOfOperation, "cause": cause}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func idsWhere(ctx context.Context, tx store.DBTX, query string, args ...any) ([]string, error) {
@@ -846,12 +885,13 @@ type Certificate struct {
 	NotAfter  time.Time  `json:"notAfter"`
 	RevokedAt *time.Time `json:"revokedAt,omitempty"`
 	Reason    string     `json:"reason,omitempty"`
+	Team      string     `json:"team,omitempty"`
 	der       []byte
 }
 
 const certColumns = `serial, grant_id, account_id, names, not_before, not_after, der, revoked_at, reason`
 
-func scanCert(row interface{ Scan(...any) error }) (Certificate, error) {
+func scanCert(row scanner) (Certificate, error) {
 	var c Certificate
 	var names string
 	var nb, na int64
@@ -876,25 +916,58 @@ func (s *Service) loadCert(ctx context.Context, db store.DBTX, serial string) (C
 	return c, err
 }
 
-func (s *Service) ListCertificates(ctx context.Context, p identity.Principal, grantID string) ([]Certificate, error) {
-	if _, err := s.GetGrant(ctx, p, grantID); err != nil {
-		return nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+certColumns+` FROM certificates WHERE grant_id = ? ORDER BY not_before`, grantID)
+type CertificateFilter struct {
+	Grant   string
+	Machine string
+	Team    string
+}
+
+// ListCertificates returns a page of the Certificates the principal may read, newest first.
+func (s *Service) ListCertificates(ctx context.Context, p identity.Principal, f CertificateFilter, page paging.Request) (paging.Page[Certificate], error) {
+	var w where
+	w.readableTeams(p, "g.team")
+	w.addIf(f.Grant, "c.grant_id = ?")
+	w.addIf(f.Machine, "c.account_id = ?")
+	w.addIf(f.Team, "g.team = ?")
+	cond, args, tail := page.SQL("c.issued_at", "c.serial")
+	w.add(cond, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+prefixed("c.", certColumns)+`, c.issued_at, g.team FROM certificates c JOIN grants g ON g.id = c.grant_id`+w.String()+tail, w.args...)
 	if err != nil {
-		return nil, err
+		return paging.Page[Certificate]{}, err
 	}
 	defer rows.Close()
-	out := []Certificate{}
+	var out []Certificate
+	keys := map[string]int64{}
 	for rows.Next() {
-		c, err := scanCert(rows)
+		var issued int64
+		var team string
+		c, err := scanCert(rowWith(rows, &issued, &team))
 		if err != nil {
-			return nil, err
+			return paging.Page[Certificate]{}, err
 		}
+		c.Team, keys[c.Serial] = team, issued
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	return paging.Finish(page, out, func(c Certificate) paging.Key { return paging.Key{K: keys[c.Serial], ID: c.Serial} }), rows.Err()
 }
+
+// prefixed qualifies each column in a comma-separated list with prefix.
+func prefixed(prefix, columns string) string {
+	cols := strings.Split(columns, ", ")
+	for i, c := range cols {
+		cols[i] = prefix + c
+	}
+	return strings.Join(cols, ", ")
+}
+
+// rowWith scans extra trailing columns after those a scan function reads.
+func rowWith(row scanner, extra ...any) scanner {
+	return scanFunc(func(dest ...any) error { return row.Scan(append(dest, extra...)...) })
+}
+
+type scanFunc func(dest ...any) error
+
+func (f scanFunc) Scan(dest ...any) error { return f(dest...) }
 
 // predecessor returns the account's latest Certificate for the same set of names, which a new issuance renews.
 func (s *Service) predecessor(ctx context.Context, tx store.DBTX, accountID string, names []string) (string, error) {

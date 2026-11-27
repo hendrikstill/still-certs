@@ -32,6 +32,7 @@ const (
 	clientID      = "still-certs"
 	approverGroup = "it-security"
 	auditorGroup  = "auditors"
+	adminGroup    = "still-certs-admins"
 	teamPrefix    = "still-certs-team-"
 )
 
@@ -86,18 +87,26 @@ func newFakeOIDC(t *testing.T, clock *fakeClock) *fakeOIDC {
 
 func (f *fakeOIDC) token(t *testing.T, subject string, groups ...string) string {
 	t.Helper()
+	return f.tokenWithClaims(t, subject, map[string]any{"groups": groups})
+}
+
+// tokenWithClaims mints an ID token for subject with additional claims.
+func (f *fakeOIDC) tokenWithClaims(t *testing.T, subject string, extra map[string]any) string {
+	t.Helper()
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: f.key}, (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", "k1"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := f.clock.Now()
 	claims := map[string]any{
-		"iss":    f.srv.URL,
-		"aud":    clientID,
-		"sub":    subject,
-		"iat":    now.Unix(),
-		"exp":    now.Add(time.Hour).Unix(),
-		"groups": groups,
+		"iss": f.srv.URL,
+		"aud": clientID,
+		"sub": subject,
+		"iat": now.Unix(),
+		"exp": now.Add(time.Hour).Unix(),
+	}
+	for k, v := range extra {
+		claims[k] = v
 	}
 	tok, err := jwt.Signed(signer).Claims(claims).Serialize()
 	if err != nil {
@@ -114,6 +123,7 @@ type env struct {
 	dbPath string
 	cfg    app.Config
 	stop   func()
+	teams  map[string]bool
 }
 
 type envOption func(*app.Config)
@@ -129,12 +139,12 @@ func newEnv(t *testing.T, opts ...envOption) *env {
 		DatabasePath:     filepath.Join(dir, "still-certs.db"),
 		KeyEncryptionKey: kek,
 		OIDC: app.OIDCConfig{
-			Issuer:          oidc.srv.URL,
-			ClientID:        clientID,
-			GroupsClaim:     "groups",
-			TeamGroupPrefix: teamPrefix,
-			ApproverGroups:  []string{approverGroup},
-			AuditorGroups:   []string{auditorGroup},
+			Issuer:         oidc.srv.URL,
+			ClientID:       clientID,
+			GroupsClaim:    "groups",
+			ApproverGroups: []string{approverGroup},
+			AuditorGroups:  []string{auditorGroup},
+			AdminGroups:    []string{adminGroup},
 		},
 		CA: app.CAConfig{
 			Mode:       "generate",
@@ -145,7 +155,7 @@ func newEnv(t *testing.T, opts ...envOption) *env {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	e := &env{t: t, clock: clock, oidc: oidc, dbPath: cfg.DatabasePath, cfg: cfg}
+	e := &env{t: t, clock: clock, oidc: oidc, dbPath: cfg.DatabasePath, cfg: cfg, teams: map[string]bool{}}
 	e.start()
 	t.Cleanup(func() { e.stop() })
 	return e
@@ -174,8 +184,25 @@ func (e *env) restart() {
 
 func (e *env) approver() string { return e.oidc.token(e.t, "ivy", approverGroup) }
 func (e *env) auditor() string  { return e.oidc.token(e.t, "aldo", auditorGroup) }
+func (e *env) admin() string    { return e.oidc.token(e.t, "adam", adminGroup) }
 func (e *env) member(team string) string {
 	return e.oidc.token(e.t, "alice-"+team, teamPrefix+team)
+}
+func (e *env) teamAdmin(team string) string {
+	return e.oidc.token(e.t, "tess-"+team, teamPrefix+team+"-admins")
+}
+
+// team registers a Team whose members are in group still-certs-team-<id> and whose Team Admins
+// are in still-certs-team-<id>-admins, unless it is already registered.
+func (e *env) team(id string) {
+	e.t.Helper()
+	if e.teams[id] {
+		return
+	}
+	e.call(e.approver(), "POST", "/api/v1/teams", map[string]string{
+		"id": id, "displayName": "Team " + id, "memberGroup": teamPrefix + id, "adminGroup": teamPrefix + id + "-admins",
+	}, http.StatusCreated, nil)
+	e.teams[id] = true
 }
 
 // call performs a REST request, asserts the status and decodes the JSON response into out (if non-nil).
@@ -258,6 +285,7 @@ func (e *env) webProfile() {
 }
 
 func (e *env) zone(name, team string) {
+	e.team(team)
 	e.call(e.approver(), "POST", "/api/v1/zones", map[string]string{"name": name, "team": team}, http.StatusCreated, nil)
 }
 
@@ -400,4 +428,18 @@ func (e *env) issuingCA() *x509.Certificate {
 		e.t.Fatal(err)
 	}
 	return c
+}
+
+// list GETs one page of a list endpoint into items and returns the cursor of the next page.
+func (e *env) list(token, path string, items any) string {
+	e.t.Helper()
+	var page struct {
+		Items json.RawMessage `json:"items"`
+		Next  string          `json:"next"`
+	}
+	e.call(token, "GET", path, nil, http.StatusOK, &page)
+	if err := json.Unmarshal(page.Items, items); err != nil {
+		e.t.Fatalf("GET %s: items %s: %v", path, page.Items, err)
+	}
+	return page.Next
 }

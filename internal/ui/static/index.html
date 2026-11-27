@@ -241,6 +241,8 @@ const ICONS = {
   arrowLeft: '<path d="M19 12H5M11 6l-6 6 6 6"/>',
   external: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
   logout: '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 17l-5-5 5-5M5 12h11"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-6 6.5-6s5.9 2.4 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.3c2 .8 3.2 2.9 3.5 5.7"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="m13 7 4 4"/>',
 };
 const ic = (n, size) => `<svg class="i" viewBox="0 0 24 24" ${size ? `style="width:${size}px;height:${size}px"` : ""}>${ICONS[n]}</svg>`;
 
@@ -250,7 +252,7 @@ let CFG = { issuer: "", clientId: "", tickets: {} };
 let TICKETS = { system: "Ticket", urlTemplate: "", pattern: null, required: false };
 let ME = null, NOW = new Date();
 const day = 864e5;
-const S = { profiles: [], zones: [], grants: [], accounts: [], certs: [], audit: [], verify: null };
+const S = { profiles: [], zones: [], teams: [], grants: [], accounts: [], certs: [], audit: [], auditNext: "", verify: null };
 const CA = { root: null, issuing: null };
 const me = () => ME;
 const canAudit = () => !!(ME && (ME.approver || ME.auditor || ME.admin));
@@ -271,7 +273,11 @@ const ticketOk = (k) => !TICKETS.pattern || TICKETS.pattern.test(k);
 const grant = (id) => S.grants.find(g => g.id === id);
 const profOf = (name) => S.profiles.find(p => p.name === name);
 const certsOf = (gid) => S.certs.filter(c => c.grant === gid);
-const accountsOf = (gid) => S.accounts.filter(a => a.grant === gid);
+const accountsOf = (gid) => S.accounts.filter(a => a.grantId === gid);
+const teamOf = (id) => S.teams.find(t => t.id === id);
+const teamName = (id) => teamOf(id)?.name || id;
+const isTeamAdmin = (id) => me().admin || me().adminTeams.includes(id);
+const canRegisterTeams = () => me().approver || me().admin;
 const fmt = (t) => t ? t.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "-";
 const ago = (t) => { if (!t) return "-"; const n = Math.round((+NOW - +t) / day); return n <= 0 ? "today" : n === 1 ? "yesterday" : n < 60 ? `${n} days ago` : fmt(t); };
 const fmtT = (t) => t ? t.toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "UTC" }) + " UTC" : "-";
@@ -284,10 +290,24 @@ const chips = (names) => `<div class="names">${names.map(n => `<span class="chip
 const canDecide = (g) => me().approver && g.status === "pending" && g.by !== me().sub;
 const canEnroll = (g) => g.status === "approved" && me().teams.includes(g.team);
 const canRevokeCert = (c, team) => !c.revoked && (me().approver || me().teams.includes(team));
-const who = (actor) => { const i = actor.indexOf(":"), k = actor.slice(0, i), id = actor.slice(i + 1); return k === "user" ? esc(id) : k === "acme-account" ? `ACME account <span class="mono">${esc(id)}</span>` : esc(actor); };
+const machineName = (id) => { const a = S.accounts.find(x => x.id === id); return a ? a.name : id; };
+const who = (actor) => { const i = actor.indexOf(":"), k = actor.slice(0, i), id = actor.slice(i + 1); return k === "user" ? esc(id) : k === "acme-account" ? `Machine <span class="mono">${esc(machineName(id))}</span>` : esc(actor); };
 const ACTIONS = { "grant.requested": "requested Grant", "grant.approved": "approved Grant", "grant.rejected": "rejected Grant", "grant.revoked": "revoked Grant",
-  "certificate.issued": "issued certificate", "certificate.revoked": "revoked certificate", "acme_account.registered": "registered ACME account",
-  "acme_account.deactivated": "deactivated ACME account", "eab_token.created": "created EAB Token", "zone.assigned": "assigned Zone", "profile.created": "created Profile" };
+  "certificate.issued": "issued certificate", "certificate.revoked": "revoked certificate", "acme_account.registered": "registered Machine",
+  "acme_account.deactivated": "deactivated Machine", "acme_account.labelled": "labelled Machine", "acme_account.key_changed": "rolled over the Machine's account key",
+  "eab_token.created": "created EAB Token", "zone.assigned": "assigned Zone", "profile.created": "created Profile",
+  "team.registered": "registered Team", "team.archived": "archived Team", "team.default_addresses_changed": "changed Default Notification Addresses of Team", "team.updated": "changed Team" };
+const CRL_REASONS = ["unspecified", "keyCompromise", "cACompromise", "affiliationChanged", "superseded", "cessationOfOperation", "certificateHold", "", "removeFromCRL", "privilegeWithdrawn", "aACompromise"];
+function evDetails(e) {
+  const d = e.details || {}, out = [];
+  if (d.accountId && e.action.startsWith("acme_account.")) out.push(`Machine ${machineName(d.accountId)}`);
+  if (d.label !== undefined && e.action === "acme_account.labelled") out.push(d.label ? `label "${d.label}"` : "label removed");
+  if (Array.isArray(d.names)) out.push(d.names.join(", "));
+  if (d.reason !== undefined && e.action === "certificate.revoked") { const r = typeof d.reason === "number" ? CRL_REASONS[d.reason] : d.reason; out.push(REASON_LABEL[r] || r); }
+  if (d.cause) out.push(d.cause);
+  if (Array.isArray(d.addresses)) out.push(d.addresses.join(", ") || "none");
+  return out.filter(Boolean).join(" · ");
+}
 const REASON_LABEL = { unspecified: "Unspecified", keyCompromise: "Key compromise", cACompromise: "CA compromise", affiliationChanged: "Affiliation changed", superseded: "Superseded",
   cessationOfOperation: "Cessation of operation", certificateHold: "Certificate hold", privilegeWithdrawn: "Privilege withdrawn", aACompromise: "AA compromise" };
 const KU = { digitalSignature: "Digital Signature", keyEncipherment: "Key Encipherment", contentCommitment: "Content Commitment", dataEncipherment: "Data Encipherment", keyAgreement: "Key Agreement", certSign: "Certificate Sign", crlSign: "CRL Sign" };
@@ -295,11 +315,11 @@ const EKU = { serverAuth: "TLS Web Server Authentication", clientAuth: "TLS Web 
 const colonHex = (h) => (h || "").toUpperCase().match(/../g)?.join(":") || "";
 const lines = (s) => s.split("\n").map(x => x.trim()).filter(Boolean);
 const isEmail = (e) => /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(e);
-const allTeams = () => [...new Set([...S.zones.map(z => z.team), ...S.grants.map(g => g.team), ...me().teams])].sort();
+const allTeams = () => S.teams.filter(t => !t.archived).map(t => t.id).sort();
 const inZone = (name, zone) => name === zone || name.endsWith("." + zone);
 const ownerOf = (name, except) => S.zones.filter(z => z.name !== except && inZone(name.replace(/^\*\./, ""), z.name)).sort((a, b) => b.name.length - a.name.length)[0];
 const activeGrantsOf = (profile) => S.grants.filter(g => g.profile === profile && g.status === "approved");
-const teamContacts = (team) => S.grants.find(g => g.team === team && g.contacts.length)?.contacts || [];
+const teamContacts = (team) => teamOf(team)?.addresses || [];
 function toast(msg, err) {
   const t = document.getElementById("toast"); t.innerHTML = ic(err ? "alert" : "check") + esc(msg); t.className = err ? "err" : ""; t.style.display = "flex";
   clearTimeout(toast.h); toast.h = setTimeout(() => t.style.display = "none", err ? 7000 : 2600);
@@ -314,13 +334,22 @@ async function api(path, opts = {}) {
   const headers = { Authorization: "Bearer " + sessionStorage.getItem(TOKEN_KEY) };
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch("/api/v1" + path, { method: opts.method || "GET", headers, body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined });
-  if (res.status === 401) { signOut("Your session has expired. Sign in again."); throw new AuthError("Session expired"); }
   const text = await res.text();
   let data = null; try { data = text ? JSON.parse(text) : null; } catch { /* non-JSON body */ }
+  if (res.status === 401) { signOut(authMessage(data)); throw new AuthError("Session expired"); }
   if (!res.ok) throw new Error(data?.error || `Request failed: ${res.status} ${res.statusText}`);
   return data;
 }
+// A 401 with an explanatory error (e.g. an Entra ID group overage) is shown as is.
+const authMessage = (data) => data?.error && data.error !== "authentication required" ? `Sign-in refused: ${data.error}` : "Your session has expired. Sign in again.";
 const post = (path, body) => api(path, { method: "POST", body: body || {} });
+const pageUrl = (path, limit, cursor) => `${path}${path.includes("?") ? "&" : "?"}limit=${limit}${cursor ? "&cursor=" + encodeURIComponent(cursor) : ""}`;
+// apiAll follows the next cursors of a paged list until it is exhausted.
+async function apiAll(path) {
+  const out = []; let next = "";
+  do { const d = await api(pageUrl(path, 500, next)); out.push(...(d?.items || [])); next = d?.next || ""; } while (next);
+  return out;
+}
 const dt = (s) => s ? new Date(s) : null;
 function durDays(s) {
   const m = /^(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?$/.exec(s || "");
@@ -335,35 +364,38 @@ const mapProfile = (p) => ({ name: p.name, desc: p.description || "", keyAlgorit
   grantDays: durDays(p.grantLifetime), cert: daysText(durDays(p.certificateLifetime)), grant: daysText(durDays(p.grantLifetime)), wildcards: !!p.allowWildcards,
   suffixes: p.allowedSuffixes || [], orgs: p.organizations || [] });
 const mapGrant = (g) => ({ id: g.id, team: g.team, names: g.names || [], profile: g.profile, status: g.status, by: g.requestedBy, decidedBy: g.decidedBy || "", comment: g.comment || "",
-  created: dt(g.createdAt), approved: dt(g.approvedAt), expires: dt(g.expiresAt), cn: g.commonName || "", org: g.organization || "", contacts: g.contacts || [],
-  tickets: g.tickets || [], reason: g.reason || "" });
+  created: dt(g.createdAt), approved: dt(g.approvedAt), decided: dt(g.decidedAt), revoked: dt(g.revokedAt), expires: dt(g.expiresAt), cn: g.commonName || "", org: g.organization || "",
+  contacts: g.contacts || [], tickets: g.tickets || [], justification: g.justification || "" });
 const clientName = (ua) => { const m = /^([\w.-]+)\/([\w.-]+)/.exec(ua || ""); return m ? `${m[1]} ${m[2]}` : (ua || "").split(" ")[0] || "ACME client"; };
-const mapAccount = (a) => ({ id: a.id, grant: a.grantId, team: a.team, status: a.status, created: dt(a.enrolledAt), enrolledBy: a.enrolledBy || "", eab: a.eabKeyId || "",
-  tokenAt: dt(a.eabCreatedAt), thumb: a.thumbprint || "", contact: (a.contact || []).map(c => c.replace(/^mailto:/, "")), lastSeen: dt(a.lastSeenAt), ip: a.lastIp || "",
-  ua: a.userAgent || "", label: clientName(a.userAgent) });
-const mapCert = (c) => ({ serial: c.serial, grant: c.grantId, acc: c.accountId, names: c.names || [], nb: dt(c.notBefore), na: dt(c.notAfter), revoked: dt(c.revokedAt),
+const mapAccount = (a) => ({ id: a.id, grantId: a.grantId, team: a.team, status: a.status, created: dt(a.enrolledAt), enrolledBy: a.enrolledBy || "", eab: a.eabKeyId || "",
+  tokenAt: dt(a.eabCreatedAt), thumb: a.thumbprint || "", jwk: a.jwk || null, contact: (a.contact || []).map(c => c.replace(/^mailto:/, "")), lastSeen: dt(a.lastSeenAt), ip: a.lastIp || "",
+  ua: a.userAgent || "", label: a.label || "", name: a.label || a.id, client: clientName(a.userAgent) });
+const mapCert = (c) => ({ serial: c.serial, grant: c.grantId, acc: c.accountId, team: c.team || "", names: c.names || [], nb: dt(c.notBefore), na: dt(c.notAfter), revoked: dt(c.revokedAt),
   reason: c.reason || "" });
+const mapTeam = (t) => ({ id: t.id, name: t.displayName || t.id, memberGroup: t.memberGroup || "", adminGroup: t.adminGroup || "", created: dt(t.createdAt),
+  addresses: t.defaultNotificationAddresses || [], archived: !!t.archived, orphaned: !!t.orphaned, lastSeen: dt(t.lastMemberSeenAt) });
+const mapEvent = (e) => ({ ...e, t: dt(e.time) });
 
 async function load() {
   NOW = new Date();
   const m = await api("/me");
-  ME = { sub: m.subject, teams: m.teams || [], approver: !!m.approver, auditor: !!m.auditor, admin: !!m.admin };
-  const [profiles, zones, grants, audit, verify] = await Promise.all([api("/profiles"), api("/zones"), api("/grants"),
-    canAudit() ? api("/audit") : [], canAudit() ? api("/audit/verify").catch(e => ({ error: e.message })) : null]);
-  S.profiles = (profiles || []).map(mapProfile);
-  S.zones = zones || [];
-  S.grants = (grants || []).map(mapGrant).sort((a, b) => +b.created - +a.created);
-  const issued = S.grants.filter(g => g.status !== "pending" && g.status !== "rejected");
-  const per = await Promise.all(issued.map(g => Promise.all([api(`/grants/${encodeURIComponent(g.id)}/certificates`), api(`/grants/${encodeURIComponent(g.id)}/accounts`)])));
-  S.certs = per.flatMap(([c]) => (c || []).map(mapCert)).sort((a, b) => +b.nb - +a.nb);
-  S.accounts = per.flatMap(([, a]) => (a || []).map(mapAccount));
-  S.audit = (audit || []).map(e => ({ ...e, t: dt(e.time) })).reverse();
+  ME = { sub: m.subject, teams: m.teams || [], adminTeams: m.adminTeams || [], approver: !!m.approver, auditor: !!m.auditor, admin: !!m.admin };
+  const [profiles, zones, teams, grants, certs, machines, audit, verify] = await Promise.all([api("/profiles"), api("/zones"), api("/teams"), apiAll("/grants"),
+    apiAll("/certificates"), apiAll("/machines"), canAudit() ? api(pageUrl("/audit", 500)) : null, canAudit() ? api("/audit/verify").catch(e => ({ error: e.message })) : null]);
+  S.profiles = (profiles?.items || []).map(mapProfile);
+  S.zones = zones?.items || [];
+  S.teams = (teams?.items || []).map(mapTeam).sort((a, b) => a.name.localeCompare(b.name));
+  S.grants = grants.map(mapGrant).sort((a, b) => +b.created - +a.created);
+  S.certs = certs.map(mapCert).sort((a, b) => +b.nb - +a.nb);
+  S.accounts = machines.map(mapAccount);
+  S.audit = (audit?.items || []).map(mapEvent);
+  S.auditNext = audit?.next || "";
   S.verify = verify;
   for (const k in LZ) delete LZ[k];
 }
 async function reload() { await load(); render(); }
 
-// Lazily fetched details (certificate and machine drawers); cleared on every reload.
+// Lazily fetched details (certificate, machine and team drawers, activity); cleared on every reload.
 const LZ = {};
 function lazy(key, path) {
   if (LZ[key]) return LZ[key];
@@ -371,9 +403,20 @@ function lazy(key, path) {
   api(path).then(d => { e.data = d; }, err => { e.error = err.message; }).finally(() => { e.loading = false; if (LZ[key] === e) render(); });
   return e;
 }
+// pagedLazy fetches the first page of a paged list; morePaged appends the next one.
+function pagedLazy(key, path) {
+  if (!LZ[key]) { LZ[key] = { path, items: [], next: "" }; morePaged(key); }
+  return LZ[key];
+}
+function morePaged(key) {
+  const e = LZ[key]; if (!e || e.loading) return;
+  e.loading = true; e.error = "";
+  api(pageUrl(e.path, 100, e.next)).then(d => { e.items.push(...(d?.items || []).map(mapEvent)); e.next = d?.next || ""; }, err => { e.error = err.message; })
+    .finally(() => { e.loading = false; if (LZ[key] === e) render(); });
+}
 function accountOf(id) {
   const a = S.accounts.find(x => x.id === id); if (a) return a;
-  const L = lazy("acc:" + id, `/accounts/${encodeURIComponent(id)}`);
+  const L = lazy("acc:" + id, `/machines/${encodeURIComponent(id)}`);
   return L.data ? mapAccount(L.data) : null;
 }
 
@@ -408,7 +451,7 @@ async function loadCA() {
 async function download(serial, format) {
   try {
     const res = await fetch(`/api/v1/certificates/${encodeURIComponent(serial)}/download?format=${format}`, { headers: { Authorization: "Bearer " + sessionStorage.getItem(TOKEN_KEY) } });
-    if (res.status === 401) { signOut("Your session has expired. Sign in again."); return; }
+    if (res.status === 401) { signOut(authMessage(await res.json().catch(() => null))); return; }
     if (!res.ok) { const d = await res.json().catch(() => null); throw new Error(d?.error || `Download failed: ${res.status}`); }
     const name = /filename="?([^";]+)"?/.exec(res.headers.get("Content-Disposition") || "")?.[1] || `${serial}.pem`;
     saveBlob(name, await res.blob()); toast(`Downloaded ${name}`);
@@ -437,6 +480,31 @@ const A = {
     toast(withCerts ? "Grant and certificates revoked" : "Grant revoked, accounts deactivated");
   }),
   revokeCert: (serial, reason) => act(async () => { await post(`/certificates/${serial}/revoke`, { reason }); modal = null; await reload(); toast("Certificate revoked and published on the CRL"); }),
+  labelMachine: (id, label) => act(async () => {
+    const m = await api(`/machines/${encodeURIComponent(id)}`, { method: "PATCH", body: { label: label.trim() } }); modal = null; await reload();
+    toast(m.label ? `Machine labelled ${m.label}` : "Machine label removed");
+  }),
+  deactivateMachine: (id, withCerts, comment) => act(async () => {
+    await post(`/machines/${encodeURIComponent(id)}/deactivate`, { revokeCertificates: withCerts, comment }); modal = null; await reload();
+    toast(withCerts ? "Machine deactivated and its certificates revoked" : "Machine deactivated");
+  }),
+  registerTeam: (t) => act(async () => {
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(t.id.trim())) throw new Error("Team ID: 1 to 63 lowercase letters, digits or dashes, not starting with a dash.");
+    if (t.adminGroup.trim() && t.adminGroup.trim() === t.memberGroup.trim()) throw new Error("The Team Admin group must differ from the member group.");
+    const r = await post("/teams", { id: t.id.trim(), displayName: t.displayName.trim(), memberGroup: t.memberGroup.trim(), adminGroup: t.adminGroup.trim() });
+    modal = null; await reload(); drawer = { kind: "team", id: r.id }; render(); toast(`Team ${r.displayName} registered`);
+  }),
+  setTeamAddresses: (id, text) => act(async () => {
+    const addresses = lines(text), bad = addresses.filter(m => !isEmail(m));
+    if (bad.length) throw new Error(`Not an e-mail address: ${bad.join(", ")}`);
+    await api(`/teams/${encodeURIComponent(id)}/notification-addresses`, { method: "PUT", body: { addresses } }); modal = null; await reload(); toast("Default Notification Addresses saved");
+  }),
+  updateTeam: (id, t) => act(async () => {
+    if (t.adminGroup.trim() && t.adminGroup.trim() === t.memberGroup.trim()) throw new Error("The Team Admin group must differ from the member group.");
+    const r = await api(`/teams/${encodeURIComponent(id)}`, { method: "PUT", body: { displayName: t.displayName.trim(), memberGroup: t.memberGroup.trim(), adminGroup: t.adminGroup.trim() } });
+    modal = null; await reload(); toast(`Team ${r.displayName || r.id} saved`);
+  }),
+  archiveTeam: (id) => act(async () => { await post(`/teams/${encodeURIComponent(id)}/archive`); modal = null; await reload(); toast(`Team ${teamName(id)} archived`); }),
   enroll: (id) => act(async () => { const tok = await post(`/grants/${id}/eab-tokens`); eabTab = "certbot"; modal = { kind: "eab", arg: { id, tok } }; errMsg = ""; render(); }),
   assignZone: (name, team) => act(async () => {
     const z = await post("/zones", { name: name.trim().toLowerCase().replace(/\.$/, ""), team: team.trim() });
@@ -452,7 +520,7 @@ const A = {
     ed = null; page = "profiles"; await reload(); toast(`Profile ${p.name} created`);
   }),
   request: () => act(async () => {
-    const body = { team: rq.team, names: [...new Set(sfx(rq.names.toLowerCase()))], profile: rq.profile, contacts: lines(rq.contacts), tickets: parseTickets(rq.tickets), reason: rq.reason.trim() };
+    const body = { team: rq.team, names: [...new Set(sfx(rq.names.toLowerCase()))], profile: rq.profile, contacts: lines(rq.contacts), tickets: parseTickets(rq.tickets), justification: rq.justification.trim() };
     if (rqCn()) body.commonName = rqCn();
     if (rq.org) body.organization = rq.org;
     const g = await post("/grants", body);
@@ -478,42 +546,45 @@ function renderOverlay() {
     `<button class="ghost" title="${expanded ? "Collapse to side panel" : "Expand"} (E)" onclick="expanded=!expanded;render()">${ic(expanded ? "collapse" : "expand")}</button>`);
   document.querySelector(".modal [autofocus]")?.focus();
 }
-const DRAWERS = { grant: (id) => grantDrawer(id), cert: (id) => certDrawer(id), profile: (id) => profileDrawer(id), machine: (id) => machineDrawer(id) };
+const DRAWERS = { grant: (id) => grantDrawer(id), cert: (id) => certDrawer(id), profile: (id) => profileDrawer(id), machine: (id) => machineDrawer(id), team: (id) => teamDrawer(id) };
 const head = (title, sub) => `<div class="drawer-head"><div style="flex:1;min-width:0"><h2 style="word-break:break-word">${title}</h2>${sub || ""}</div><button class="ghost" onclick="${modal ? "closeModal()" : "closeAll()"}">${ic("x")}</button></div>`;
 const idSub = (st, id) => `<div style="display:flex;gap:8px;align-items:center">${st}<span class="mono faint">${esc(id)}</span></div>`;
 const loadingDrawer = (id, err) => head(err ? "Not available" : "Loading", idSub("", id)) + `<div class="drawer-body">${err ? `<div class="msg err">${ic("alert")}<span>${esc(err)}</span></div>` : `<div class="loading">Loading details</div>`}</div>
   <div class="drawer-foot"><button onclick="closeAll()">Close</button></div>`;
 const link = (kind, id, text, cls) => `<a href="#" class="lnk ${cls || ""}" onclick="event.stopPropagation();openDrawer('${kind}','${jsq(id)}');return false">${esc(text ?? id)}</a>`;
 const subjectOf = (cn, org) => [cn && `CN=${cn}`, org && `O=${org}`].filter(Boolean).join(", ") || "(empty subject)";
-function activity(evs, withSubject) {
-  if (!canAudit()) return "";
-  return `<div class="section-t">Activity</div><div class="timeline">${evs.map(e => `<div class="tl"><b>${who(e.actor)}</b> ${esc(ACTIONS[e.action] || e.action)}${withSubject ? ` <span class="mono faint">${esc(e.subject.split(":").slice(1).join(":"))}</span>` : ""}
-    ${e.details?.comment ? `<div class="muted" style="font-size:12.5px">"${esc(e.details.comment)}"</div>` : ""}<div class="faint" style="font-size:12px">${fmtT(e.t)} (${ago(e.t)})</div></div>`).join("") || '<div class="faint">No activity.</div>'}</div>`;
+// activity lists a Grant's audit events (paged, newest first), optionally narrowed by keep.
+function activity(grantId, keep, withSubject) {
+  const key = "act:" + grantId, L = pagedLazy(key, `/grants/${encodeURIComponent(grantId)}/activity`), evs = keep ? L.items.filter(keep) : L.items;
+  const more = L.next ? `<button style="margin-top:10px" ${L.loading ? "disabled" : ""} onclick="morePaged('${jsq(key)}')">${L.loading ? "Loading" : "Load older activity"}</button>` : "";
+  return `<div class="section-t">Activity</div><div class="timeline">${evs.map(e => { const d = evDetails(e); return `<div class="tl"><b>${who(e.actor)}</b> ${esc(ACTIONS[e.action] || e.action)}${withSubject ? ` <span class="mono faint">${esc(e.subject.split(":").slice(1).join(":"))}</span>` : ""}
+    ${d ? `<div class="muted" style="font-size:12.5px">${esc(d)}</div>` : ""}${e.details?.comment ? `<div class="muted" style="font-size:12.5px">"${esc(e.details.comment)}"</div>` : ""}<div class="faint" style="font-size:12px">${fmtT(e.t)} (${ago(e.t)})</div></div>`; }).join("")
+    || (L.error ? `<div class="msg err">${ic("alert")}<span>${esc(L.error)}</span></div>` : L.loading ? '<div class="faint">Loading activity</div>' : L.next ? '<div class="faint">No matching activity on this page.</div>' : '<div class="faint">No activity.</div>')}</div>${more}`;
 }
 
 function grantDrawer(id) {
   const g = grant(id);
   if (!g) return loadingDrawer(id, "This Grant does not exist or you may not see it.");
   const accs = accountsOf(g.id), certs = certsOf(g.id), prof = profOf(g.profile);
-  const evs = S.audit.filter(e => e.subject === "grant:" + g.id || certs.some(c => e.subject === "certificate:" + c.serial));
   return head(esc(g.names.join(", ")), idSub(status(g.status), g.id)) + `<div class="drawer-body">
     <div class="section-t">Details</div>
-    <dl class="kv"><dt>Team</dt><dd>${esc(g.team)}</dd><dt>Profile</dt><dd>${link("profile", g.profile)} ${prof ? `<span class="faint">${esc(prof.keys)} · ${prof.cert}</span>` : ""}</dd>
+    <dl class="kv"><dt>Team</dt><dd>${link("team", g.team, teamName(g.team))}</dd><dt>Profile</dt><dd>${link("profile", g.profile)} ${prof ? `<span class="faint">${esc(prof.keys)} · ${prof.cert}</span>` : ""}</dd>
       <dt>Subject</dt><dd class="mono" style="font-size:12.5px">${esc(subjectOf(g.cn, g.org))}</dd>
       <dt>Notifications</dt><dd>${g.contacts.map(esc).join("<br>") || '<span class="faint">None</span>'}</dd>
       <dt>${esc(TICKETS.system)}</dt><dd>${g.tickets.length ? tickets(g.tickets) : '<span class="faint">No ticket linked</span>'}</dd>
-      <dt>Requested</dt><dd>${esc(g.by)}, ${ago(g.created)} <span class="faint">(${fmt(g.created)})</span></dd>${g.reason ? `<dt>Justification</dt><dd>${esc(g.reason)}</dd>` : ""}
-      ${g.decidedBy ? `<dt>Decided by</dt><dd>${esc(g.decidedBy)}${g.approved ? `, ${fmt(g.approved)}` : ""}</dd>` : ""}${g.comment ? `<dt>Comment</dt><dd>${esc(g.comment)}</dd>` : ""}
+      <dt>Requested</dt><dd>${esc(g.by)}, ${ago(g.created)} <span class="faint">(${fmtT(g.created)})</span></dd>${g.justification ? `<dt>Justification</dt><dd>${esc(g.justification)}</dd>` : ""}
+      ${g.decidedBy || g.decided ? `<dt>Decided</dt><dd>${esc(g.decidedBy || "-")}${g.decided ? `, ${ago(g.decided)} <span class="faint">(${fmtT(g.decided)})</span>` : ""}</dd>` : ""}${g.comment ? `<dt>Comment</dt><dd>${esc(g.comment)}</dd>` : ""}
+      ${g.revoked ? `<dt>Revoked</dt><dd>${ago(g.revoked)} <span class="faint">(${fmtT(g.revoked)})</span></dd>` : ""}
       ${g.expires ? `<dt>Valid until</dt><dd>${fmt(g.expires)} <span class="faint">(${daysLeft(g.expires) >= 0 ? daysLeft(g.expires) + " days" : "expired"})</span></dd>` : ""}</dl>
     ${g.names.some(n => n.startsWith("*.")) ? `<div class="note">${ic("alert")}<span>Wildcard request. Covers every name one level below the Zone.</span></div>` : ""}
     ${me().approver && g.status === "pending" && g.by === me().sub ? `<div class="note">${ic("alert")}<span>You requested this Grant. Another IT-Security member must decide.</span></div>` : ""}
     <div class="section-t">Machines (${accs.length})</div>
-    ${accs.map(a => `<div class="list-row" style="cursor:pointer" onclick="openDrawer('machine','${jsq(a.id)}')">${ic("server")}<div style="flex:1"><div>${esc(a.label)} <span class="mono faint">${esc(a.id)}</span></div><div class="faint" style="font-size:12px">${esc(a.ip || "no address")} · last contact ${ago(a.lastSeen)}</div></div>${accStatus(a)}</div>`).join("") || `<div class="faint">No machines enrolled yet.</div>`}
+    ${accs.map(a => `<div class="list-row" style="cursor:pointer" onclick="openDrawer('machine','${jsq(a.id)}')">${ic("server")}<div style="flex:1;min-width:0"><div>${esc(a.name)} ${a.label ? `<span class="mono faint">${esc(a.id)}</span>` : ""}</div><div class="faint" style="font-size:12px">${esc(a.client)} · ${esc(a.ip || "no address")} · last contact ${ago(a.lastSeen)}</div></div>${accStatus(a)}</div>`).join("") || `<div class="faint">No machines enrolled yet.</div>`}
     <div class="section-t">Certificates (${certs.length})</div>
     ${certs.map(c => `<div class="list-row" style="cursor:pointer" onclick="openDrawer('cert','${jsq(c.serial)}')">${ic("cert")}<span class="mono" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">${esc(c.serial)}</span><span class="faint" style="white-space:nowrap">${fmt(c.na)}</span>${status(certStatus(c))}</div>`).join("") || `<div class="faint">None issued.</div>`}
-    ${activity(evs)}
+    ${activity(g.id)}
   </div><div class="drawer-foot">
-    ${me().approver && g.status === "approved" ? `<button class="danger" onclick="openModal('revokeGrant','${jsq(g.id)}')">${ic("ban")}Revoke Grant</button>` : ""}
+    ${(me().approver || me().adminTeams.includes(g.team)) && g.status === "approved" ? `<button class="danger" onclick="openModal('revokeGrant','${jsq(g.id)}')">${ic("ban")}Revoke Grant</button>` : ""}
     ${canEnroll(g) ? `<button class="primary" onclick="A.enroll('${jsq(g.id)}')">${ic("key")}Enroll a machine</button>` : ""}
     ${canDecide(g) ? `<button onclick="openModal('reject','${jsq(g.id)}')">Reject</button><button class="primary" onclick="openModal('approve','${jsq(g.id)}')">${ic("check")}Approve</button>` : ""}
     ${!(me().approver && g.status === "approved") && !canEnroll(g) && !canDecide(g) ? `<button onclick="closeAll()">Close</button>` : ""}
@@ -562,7 +633,7 @@ function certDrawer(serial) {
       <dt>Authorized by</dt><dd>EAB-bound ACME account under Grant ${esc(c.grant)}${is.authorizedBy ? `, approved by ${esc(is.authorizedBy)}` : ""}. Names checked against the Grant and Profile ${esc(x.profile || g?.profile || "")}.</dd></dl>
 
     <div class="section-t">Machine</div>
-    ${acc ? machineCard(acc) : `<div class="faint">ACME account <span class="mono">${esc(c.acc)}</span></div>`}
+    ${acc ? machineCard(acc) : `<div class="faint">Machine <span class="mono">${esc(c.acc)}</span></div>`}
 
     <div class="section-t">Trust chain</div>
     <div class="chain">
@@ -583,35 +654,64 @@ function certDrawer(serial) {
 function machineCard(a) {
   const n = S.certs.filter(c => c.acc === a.id).length;
   return `<div class="card" style="padding:14px 16px;box-shadow:none"><div style="display:flex;gap:12px;align-items:flex-start">${ic("server")}<div style="flex:1">
-      <div style="display:flex;gap:8px;align-items:center"><b>${esc(a.label)}</b>${accStatus(a)}</div>
-      <div class="faint" style="font-size:12.5px">ACME account <span class="mono">${esc(a.id)}</span></div></div>
+      <div style="display:flex;gap:8px;align-items:center"><b>${esc(a.name)}</b>${accStatus(a)}</div>
+      <div class="faint" style="font-size:12.5px">${esc(a.client)} · ACME account <span class="mono">${esc(a.id)}</span></div></div>
       <button onclick="openDrawer('machine','${jsq(a.id)}')">Machine details</button></div>
     <dl class="kv" style="margin-top:12px;font-size:13px"><dt>Enrolled</dt><dd>${fmtT(a.created)}${a.enrolledBy ? ` by ${esc(a.enrolledBy)}` : ""}</dd>
       <dt>Last contact</dt><dd>${fmtT(a.lastSeen)}${a.ip ? ` from <span class="mono">${esc(a.ip)}</span>` : ""}</dd><dt>Certificates</dt><dd>${n} issued to this machine</dd></dl></div>`;
 }
 function machineDrawer(id) {
-  const L = lazy("acc:" + id, `/accounts/${encodeURIComponent(id)}`);
+  const L = lazy("acc:" + id, `/machines/${encodeURIComponent(id)}`);
   if (!L.data) return loadingDrawer(id, L.error);
-  const a = mapAccount(L.data), g = grant(a.grant), certs = (L.data.certificates || []).map(mapCert).sort((x, y) => +y.nb - +x.nb);
-  const cur = certs.find(c => certStatus(c) === "valid" || certStatus(c) === "expiring");
-  const evs = S.audit.filter(e => e.actor === "acme-account:" + a.id || e.details?.accountId === a.id || certs.some(c => e.subject === "certificate:" + c.serial));
-  return head(esc(a.label), idSub(accStatus(a), a.id)) + `<div class="drawer-body">
+  const a = mapAccount(L.data), g = grant(a.grantId), certs = (L.data.certificates || []).map(mapCert).sort((x, y) => +y.nb - +x.nb);
+  const cur = certs.find(c => certStatus(c) === "valid" || certStatus(c) === "expiring"), member = me().teams.includes(a.team);
+  const canDeactivate = a.status === "valid" && (member || me().approver), jwk = a.jwk ? JSON.stringify(a.jwk, null, 2) : "";
+  const mine = (e) => e.actor === "acme-account:" + a.id || e.details?.accountId === a.id || certs.some(c => e.subject === "certificate:" + c.serial);
+  return head(esc(a.name), idSub(accStatus(a), a.id)) + `<div class="drawer-body">
     <div class="section-t">Machine</div>
-    <dl class="kv"><dt>ACME client</dt><dd class="mono" style="font-size:12.5px">${esc(a.ua || "-")}</dd>
+    <dl class="kv"><dt>Label</dt><dd>${a.label ? esc(a.label) : '<span class="faint">No label</span>'}${member ? ` <a href="#" class="lnk" style="margin-left:6px" onclick="openModal('labelMachine',{id:'${jsq(a.id)}'});return false">${ic("edit")}Edit</a>` : ""}</dd>
+      <dt>ACME client</dt><dd class="mono" style="font-size:12.5px">${esc(a.ua || "-")}</dd>
       <dt>Last address</dt><dd class="mono">${esc(a.ip || "-")}</dd><dt>Last contact</dt><dd>${fmtT(a.lastSeen)} <span class="faint">(${ago(a.lastSeen)})</span></dd>
-      <dt>Grant</dt><dd>${link("grant", a.grant)} · Team ${esc(a.team)} ${g ? tickets(g.tickets) : ""}</dd></dl>
+      <dt>Grant</dt><dd>${link("grant", a.grantId)} · Team ${link("team", a.team, teamName(a.team))} ${g ? tickets(g.tickets) : ""}</dd></dl>
     <div class="section-t">Enrollment</div>
     <dl class="kv"><dt>Credentials created</dt><dd>${fmtT(a.tokenAt)}${a.enrolledBy ? ` by ${esc(a.enrolledBy)}` : ""}</dd><dt>EAB key ID</dt><dd class="mono">${esc(a.eab)} <span class="faint" style="font-family:var(--font)">· used once, now invalid</span></dd>
       <dt>Account registered</dt><dd>${fmtT(a.created)}</dd>
       <dt>Key thumbprint</dt><dd><span class="fp">${esc(a.thumb)}</span> <a href="#" onclick="copyText('${jsq(a.thumb)}','Thumbprint');return false" title="Copy">${ic("copy")}</a></dd>
+      <dt>Account key</dt><dd>${jwk ? `<div class="secret" style="margin-top:0">${esc(jwk)}<button onclick="copyText(this.parentNode.firstChild.textContent,'Account key')">${ic("copy")}Copy</button></div><div class="hint">Public JWK. Compare it with the account key on the workload.</div>` : '<span class="faint">-</span>'}</dd>
       <dt>Contact</dt><dd>${a.contact.map(esc).join("<br>") || '<span class="faint">None</span>'}</dd></dl>
     <div class="section-t">Certificate history (${certs.length})</div>
     ${certs.length ? `<table style="font-size:13px"><tr><th>Issued</th><th>Serial</th><th>Valid until</th><th>Status</th></tr>
       ${certs.map(c => `<tr class="click" onclick="openDrawer('cert','${jsq(c.serial)}')"><td style="white-space:nowrap">${fmt(c.nb)}<div class="faint" style="font-size:12px">${timeOnly(c.nb)}</div></td><td class="mono muted" style="font-size:12px;max-width:170px;overflow:hidden;text-overflow:ellipsis" title="${esc(c.serial)}">${esc(c.serial)}</td><td class="muted" style="white-space:nowrap">${fmt(c.na)}</td><td>${status(certStatus(c))}</td></tr>`).join("")}</table>` : '<div class="faint">No certificates issued yet.</div>'}
     ${cur && a.status === "valid" ? `<div class="hint" style="margin-top:8px">Next renewal expected around ${fmt(new Date(+cur.nb + (+cur.na - +cur.nb) * 2 / 3))}.</div>` : ""}
-    ${activity(evs, true)}
-  </div><div class="drawer-foot"><button onclick="closeAll()">Close</button></div>`;
+    ${activity(a.grantId, mine, true)}
+  </div><div class="drawer-foot">${canDeactivate ? `<button class="danger" onclick="openModal('deactivateMachine','${jsq(a.id)}')">${ic("ban")}Deactivate machine</button>` : ""}<button onclick="closeAll()">Close</button></div>`;
 }
+function teamDrawer(id) {
+  const L = lazy("team:" + id, `/teams/${encodeURIComponent(id)}`);
+  if (!L.data) return loadingDrawer(id, L.error);
+  const t = mapTeam(L.data), seen = (L.data.membersSeen || []).map(m => ({ sub: m.subject, t: dt(m.lastSeenAt) })).sort((x, y) => +y.t - +x.t);
+  const zones = S.zones.filter(z => z.team === t.id), grants = S.grants.filter(g => g.team === t.id && (g.status === "approved" || g.status === "pending"));
+  return head(esc(t.name), idSub(teamBadges(t), t.id)) + `<div class="drawer-body">
+    ${t.memberGroup ? "" : `<div class="msg err">${ic("alert")}<span>${NO_GROUP}${canRegisterTeams() && !t.archived ? " Use Edit to map the member group." : ""}</span></div>`}
+    ${t.orphaned ? `<div class="note">${ic("alert")}<span>Orphaned Team: no member has signed in for a long time, while its Machines may still be renewing.</span></div>` : ""}
+    <div class="section-t">Details</div>
+    <dl class="kv"><dt>Display name</dt><dd>${esc(t.name)}</dd>
+      <dt>Member group</dt><dd class="mono" style="font-size:12.5px;word-break:break-all">${t.memberGroup ? esc(t.memberGroup) : `<span style="color:var(--bad);font-family:var(--font)">${ic("alert")}Not mapped</span>`}</dd>
+      <dt>Team Admin group</dt><dd class="mono" style="font-size:12.5px;word-break:break-all">${t.adminGroup ? esc(t.adminGroup) : '<span class="faint" style="font-family:var(--font)">None</span>'}</dd>
+      <dt>Registered</dt><dd>${fmtT(t.created)}</dd><dt>Last member seen</dt><dd>${t.lastSeen ? `${ago(t.lastSeen)} <span class="faint">(${fmtT(t.lastSeen)})</span>` : '<span class="faint">Never</span>'}</dd>
+      <dt>Zones</dt><dd>${zones.length ? chips(zones.map(z => z.name)) : '<span class="faint">None</span>'}</dd><dt>Active Grants</dt><dd>${grants.length ? grants.map(g => link("grant", g.id, g.names[0] || g.id)).join(", ") : '<span class="faint">None</span>'}</dd></dl>
+    ${canRegisterTeams() && !t.archived ? `<button style="margin-top:10px" onclick="openModal('editTeam',{id:'${jsq(t.id)}'})">${ic("edit")}Edit Team</button>` : ""}
+    <div class="section-t">Default Notification Addresses</div>
+    ${t.addresses.length ? t.addresses.map(m => `<div class="list-row">${esc(m)}</div>`).join("") : '<div class="faint">None. New Grant requests start without addresses.</div>'}
+    <div class="hint" style="margin-top:6px">Prefill the Notification Addresses of new Grant requests. Changing them does not change existing Grants.</div>
+    ${isTeamAdmin(t.id) && !t.archived ? `<button style="margin-top:10px" onclick="openModal('teamAddresses',{id:'${jsq(t.id)}'})">${ic("edit")}Edit addresses</button>` : ""}
+    <div class="section-t">Members seen (${seen.length})</div>
+    ${seen.length ? `<table style="font-size:13px"><tr><th>Subject</th><th>Last signed in</th></tr>${seen.map(m => `<tr><td>${esc(m.sub)}</td><td class="muted">${ago(m.t)} <span class="faint">(${fmtT(m.t)})</span></td></tr>`).join("")}</table>`
+      : '<div class="faint">No member has signed in yet. Check that the member group is the exact value your identity provider puts in the token.</div>'}
+  </div><div class="drawer-foot">${canRegisterTeams() && !t.archived ? `<button class="danger" onclick="openModal('archiveTeam','${jsq(t.id)}')">Archive Team</button>` : ""}<button onclick="closeAll()">Close</button></div>`;
+}
+const NO_GROUP = "No member group mapped. Nobody can act for this Team until one is set.";
+const teamBadges = (t) => (t.archived ? status("expired", "Archived") : status("valid", "Active")) + (t.orphaned ? " " + status("expiring", "Orphaned") : "");
 const redBtn = 'class="primary" style="background:var(--bad);border-color:var(--bad)"';
 const MODALS = {
   approve: (id) => { const g = grant(id), p = profOf(g.profile); return head("Approve Grant request", `<div class="muted" style="font-size:13px">${esc(g.names.join(", "))}</div>`) + `<div class="drawer-body">
@@ -630,6 +730,43 @@ const MODALS = {
     <select id="mReasonCode">${["keyCompromise", "superseded", "cessationOfOperation", "affiliationChanged", "unspecified"].map(r => `<option value="${r}">${REASON_LABEL[r]}</option>`).join("")}</select>
     <div class="hint">The serial is published on the CRL immediately.</div>${errHtml()}</div>
     <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button ${redBtn} onclick="A.revokeCert('${jsq(serial)}', v('mReasonCode'))">Revoke</button></div>`,
+  labelMachine: (arg) => { if (arg.v === undefined) arg.v = accountOf(arg.id)?.label || ""; return head("Label machine", `<div class="mono faint">${esc(arg.id)}</div>`) + `<div class="drawer-body">
+    <label>Label</label><input id="mLabel" maxlength="200" value="${esc(arg.v)}" placeholder="e.g. gitlab-prod-1, rack B4" oninput="modal.arg.v=this.value" autofocus>
+    <div class="hint">Free text for your Team, up to 200 characters. Leave empty to remove the label.</div>${errHtml()}</div>
+    <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button class="primary" onclick="A.labelMachine('${jsq(arg.id)}', modal.arg.v)">${ic("check")}Save label</button></div>`; },
+  deactivateMachine: (id) => { const a = accountOf(id), n = S.certs.filter(c => c.acc === id && !c.revoked && daysLeft(c.na) >= 0).length;
+    return head("Deactivate machine", `<div class="muted" style="font-size:13px">${esc(a?.name || id)}</div>`) + `<div class="drawer-body">
+    <p class="muted">The machine can no longer obtain or renew certificates. This cannot be undone; enroll the workload again with a new EAB Token to resume.</p>
+    <label style="display:flex;gap:8px;align-items:center;color:var(--text)"><input type="checkbox" id="mCerts" style="width:auto;height:auto"> Also revoke its certificates${n ? ` (${n} active)` : ""}</label>
+    <div class="hint">Otherwise they stay valid until they expire.</div>
+    <label>Comment</label><textarea id="mComment"></textarea>${errHtml()}</div>
+    <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button ${redBtn} onclick="A.deactivateMachine('${jsq(id)}', document.getElementById('mCerts').checked, v('mComment'))">Deactivate machine</button></div>`; },
+  registerTeam: (t) => { const f = (k, l, ph, hint, cls) => `<label>${l}</label><input class="${cls || ""}" value="${esc(t[k])}" placeholder="${ph}" oninput="modal.arg.${k}=this.value" ${k === "id" ? "autofocus" : ""}>${hint ? `<div class="hint">${hint}</div>` : ""}`;
+    return head("Register Team", `<div class="muted" style="font-size:13px">Map a directory group to a Team in still-certs.</div>`) + `<div class="drawer-body">
+    ${f("id", "Team ID", "e.g. platform", "Lowercase letters, digits and dashes. Cannot be changed later.", "mono")}
+    ${f("displayName", "Display name", "e.g. Platform Engineering")}
+    ${f("memberGroup", "Member group", "Entra ID object ID or Keycloak group path", "The exact value the identity provider puts in the groups claim.", "mono")}
+    ${f("adminGroup", 'Team Admin group <span class="faint" style="font-weight:400">(optional)</span>', "Entra ID object ID or Keycloak group path", "Team Admins maintain the Default Notification Addresses. Must differ from the member group.", "mono")}
+    ${errHtml()}</div>
+    <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button class="primary" onclick="A.registerTeam(modal.arg)">${ic("plus")}Register Team</button></div>`; },
+  editTeam: (arg) => {
+    if (arg.displayName === undefined) { const t = teamOf(arg.id) || mapTeam(LZ["team:" + arg.id]?.data || { id: arg.id }); Object.assign(arg, { displayName: t.name, memberGroup: t.memberGroup, adminGroup: t.adminGroup }); }
+    const f = (k, l, ph, hint, cls) => `<label>${l}</label><input class="${cls || ""}" value="${esc(arg[k])}" placeholder="${ph}" oninput="modal.arg.${k}=this.value" ${k === "displayName" ? "autofocus" : ""}>${hint ? `<div class="hint">${hint}</div>` : ""}`;
+    return head("Edit Team", `<div class="muted" style="font-size:13px">${esc(teamName(arg.id))} <span class="mono faint">${esc(arg.id)}</span></div>`) + `<div class="drawer-body">
+    ${f("displayName", "Display name", "e.g. Platform Engineering")}
+    ${f("memberGroup", "Member group", "Entra ID object ID or Keycloak group path", "The exact value the identity provider puts in the groups claim. Changing it changes who can act for this Team.", "mono")}
+    ${f("adminGroup", 'Team Admin group <span class="faint" style="font-weight:400">(optional)</span>', "Entra ID object ID or Keycloak group path", "Team Admins maintain the Default Notification Addresses. Must differ from the member group.", "mono")}
+    <div class="hint" style="margin-top:10px">The Team ID cannot be changed.</div>${errHtml()}</div>
+    <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button class="primary" onclick="A.updateTeam('${jsq(arg.id)}', modal.arg)">${ic("check")}Save</button></div>`; },
+  teamAddresses: (arg) => { if (arg.v === undefined) arg.v = teamContacts(arg.id).join("\n"); return head("Default Notification Addresses", `<div class="muted" style="font-size:13px">Team ${esc(teamName(arg.id))}</div>`) + `<div class="drawer-body">
+    <label>E-mail addresses</label><textarea style="height:110px" placeholder="team@example.corp" oninput="modal.arg.v=this.value" autofocus>${esc(arg.v)}</textarea>
+    <div class="hint">One per line. Prefill new Grant requests; existing Grants keep their addresses. Prefer a shared mailbox.</div>${errHtml()}</div>
+    <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button class="primary" onclick="A.setTeamAddresses('${jsq(arg.id)}', modal.arg.v)">${ic("check")}Save</button></div>`; },
+  archiveTeam: (id) => { const z = S.zones.filter(x => x.team === id).length, g = S.grants.filter(x => x.team === id && (x.status === "approved" || x.status === "pending")).length;
+    return head("Archive Team", `<div class="muted" style="font-size:13px">${esc(teamName(id))} <span class="mono faint">${esc(id)}</span></div>`) + `<div class="drawer-body">
+    <p class="muted">An archived Team can no longer request Grants or own Zones. It is never deleted, so its history stays resolvable.</p>
+    ${z || g ? `<div class="note">${ic("alert")}<span>The Team still has ${z} Zone${z === 1 ? "" : "s"} and ${g} pending or active Grant${g === 1 ? "" : "s"}. Reassign the Zones and let the Grants end first.</span></div>` : ""}${errHtml()}</div>
+    <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button ${redBtn} onclick="A.archiveTeam('${jsq(id)}')">Archive Team</button></div>`; },
   eab: ({ id, tok }) => {
     const g = grant(id), dir = location.origin + "/acme/directory", kid = tok.keyId, hmac = tok.hmacKey, email = g.contacts[0] || "ops@example.corp";
     const q = (n) => n.startsWith("*") ? `'${n}'` : n, slug = (g.names[0] || g.id).replace(/^\*\./, "wildcard-").replace(/[^a-z0-9-]/g, "-");
@@ -673,16 +810,16 @@ function grantsPage(approvals) {
     ${approvals ? "" : kpis()}
     <div class="card">${approvals ? "" : `<div class="toolbar"><div class="seg">${filters.map(([k, l]) => `<button class="${filter === k ? "on" : ""}" onclick="filter='${k}';render()">${l}</button>`).join("")}</div></div>`}
     <table><tr><th>Names</th><th>Team</th><th>Profile</th><th>${esc(TICKETS.system)}</th><th>Status</th><th>Machines</th><th>${approvals ? "Requested" : "Valid until"}</th></tr>
-    ${list.map(g => `<tr class="click ${drawer?.id === g.id ? "sel" : ""}" onclick="openDrawer('grant','${jsq(g.id)}')"><td>${chips(g.names)}</td><td>${esc(g.team)}</td><td>${esc(g.profile)}</td><td>${tickets(g.tickets) || '<span class="faint">-</span>'}</td><td>${status(ending(g) ? "expiring" : g.status, ending(g) ? "Ending soon" : null)}</td>
+    ${list.map(g => `<tr class="click ${drawer?.id === g.id ? "sel" : ""}" onclick="openDrawer('grant','${jsq(g.id)}')"><td>${chips(g.names)}</td><td>${esc(teamName(g.team))}</td><td>${esc(g.profile)}</td><td>${tickets(g.tickets) || '<span class="faint">-</span>'}</td><td>${status(ending(g) ? "expiring" : g.status, ending(g) ? "Ending soon" : null)}</td>
       <td>${accountsOf(g.id).length || '<span class="faint">-</span>'}</td><td class="muted" style="white-space:nowrap">${approvals ? `${esc(g.by)}, ${ago(g.created)}` : fmt(g.expires)}</td></tr>`).join("")}</table>
     ${list.length ? "" : `<div class="empty">${approvals ? "No pending requests." : "No Grants match."}</div>`}</div>`;
 }
 function certsPage() {
-  const ql = q.toLowerCase(), list = S.certs.filter(c => !q || c.names.some(n => n.includes(ql)) || c.serial.includes(ql) || c.grant.includes(ql));
+  const ql = q.toLowerCase(), list = S.certs.filter(c => !q || c.names.some(n => n.includes(ql)) || c.serial.includes(ql) || c.grant.includes(ql) || machineName(c.acc).toLowerCase().includes(ql));
   return `<div class="page-head"><div><h1>Certificates</h1><p>Issued via ACME. Renewal is automatic while the Grant is active.</p></div></div>
     <div class="card"><table><tr><th>Subject names</th><th>Serial</th><th>Machine</th><th>Issued</th><th>Expires</th><th>Status</th></tr>
     ${list.map(c => { const used = Math.min(1, Math.max(0, (+NOW - +c.nb) / (+c.na - +c.nb))), a = S.accounts.find(x => x.id === c.acc);
-      return `<tr class="click" onclick="openDrawer('cert','${jsq(c.serial)}')"><td>${chips(c.names)}</td><td class="mono muted" style="font-size:12.5px">${esc(c.serial)}</td><td>${a ? esc(a.label) : ""}<div class="faint mono" style="font-size:11.5px;max-width:190px;overflow:hidden;text-overflow:ellipsis" title="${esc(c.acc)}">${esc(c.acc)}</div></td><td class="muted" style="white-space:nowrap">${fmt(c.nb)}<div class="faint" style="font-size:12px">${timeOnly(c.nb)}</div></td>
+      return `<tr class="click" onclick="openDrawer('cert','${jsq(c.serial)}')"><td>${chips(c.names)}</td><td class="mono muted" style="font-size:12.5px">${esc(c.serial)}</td><td>${a?.label ? `${esc(a.label)}<div class="faint mono" style="font-size:11.5px;max-width:190px;overflow:hidden;text-overflow:ellipsis" title="${esc(c.acc)}">${esc(c.acc)}</div>` : `<div class="mono muted" style="font-size:12px;max-width:190px;overflow:hidden;text-overflow:ellipsis" title="${esc(c.acc)}">${esc(c.acc)}</div>`}</td><td class="muted" style="white-space:nowrap">${fmt(c.nb)}<div class="faint" style="font-size:12px">${timeOnly(c.nb)}</div></td>
       <td class="muted"><div style="white-space:nowrap">${fmt(c.na)}</div>${c.revoked ? "" : `<span class="bar ${certStatus(c) === "expiring" ? "warn" : ""}"><i style="width:${used * 100}%"></i></span>`}</td><td>${status(certStatus(c))}</td></tr>`; }).join("")}</table>
     ${list.length ? "" : `<div class="empty">No certificates${q ? " match" : " issued yet"}.</div>`}</div>`;
 }
@@ -708,6 +845,21 @@ function zonesPage() {
       return `<tr><td><span class="chip">${esc(z.name)}</span></td><td>${esc(z.team)}</td><td>${p ? `<span class="mono muted">${esc(p.name)}</span> <span class="faint">Team ${esc(p.team)}</span>` : '<span class="faint">-</span>'}</td>
         <td>${n || '<span class="faint">-</span>'}</td></tr>`; }).join("")}</table>
     ${list.length ? "" : `<div class="empty">No Zones.</div>`}</div>`;
+}
+
+function teamsPage() {
+  const ql = q.toLowerCase(), list = S.teams.filter(t => !q || [t.id, t.name, t.memberGroup, t.adminGroup].some(s => s.toLowerCase().includes(ql)));
+  const all = me().approver || me().auditor || me().admin;
+  return `<div class="page-head"><div><h1>Teams</h1><p>${all ? "Teams registered in still-certs. Membership comes from the directory groups." : "The Teams you belong to. Membership comes from your directory groups."}</p></div>
+      ${canRegisterTeams() ? `<button class="primary" onclick="openModal('registerTeam',{id:'',displayName:'',memberGroup:'',adminGroup:''})">${ic("plus")}Register Team</button>` : ""}</div>
+    ${(() => { const n = S.teams.filter(t => !t.memberGroup && !t.archived).length; return n ? `<div class="banner warn">${ic("alert")}<span><b>${n} Team${n === 1 ? " has" : "s have"} no member group mapped.</b> Nobody can act for ${n === 1 ? "it" : "them"} until one is set.</span></div>` : ""; })()}
+    <div class="card"><table><tr><th>Team</th><th>Member group</th><th>Team Admin group</th><th>Zones</th><th>Last member seen</th><th>Status</th></tr>
+    ${list.map(t => { const z = S.zones.filter(x => x.team === t.id).length;
+      return `<tr class="click ${drawer?.kind === "team" && drawer.id === t.id ? "sel" : ""}" onclick="openDrawer('team','${jsq(t.id)}')"><td>${esc(t.name)}<div class="faint mono" style="font-size:11.5px">${esc(t.id)}</div></td>
+        <td class="mono muted" style="font-size:12px;max-width:220px;overflow:hidden;text-overflow:ellipsis" title="${esc(t.memberGroup || NO_GROUP)}">${t.memberGroup ? esc(t.memberGroup) : `<span style="color:var(--bad);font-family:var(--font)">${ic("alert")}Not mapped</span>`}</td>
+        <td class="mono muted" style="font-size:12px;max-width:220px;overflow:hidden;text-overflow:ellipsis" title="${esc(t.adminGroup)}">${t.adminGroup ? esc(t.adminGroup) : '<span class="faint">-</span>'}</td>
+        <td>${z || '<span class="faint">-</span>'}</td><td class="muted" style="white-space:nowrap">${t.lastSeen ? ago(t.lastSeen) : '<span class="faint">Never</span>'}</td><td style="white-space:nowrap">${teamBadges(t)}</td></tr>`; }).join("")}</table>
+    ${list.length ? "" : `<div class="empty">${q ? "No Teams match." : canRegisterTeams() ? "No Teams registered yet. Register one so it can own Zones and request Grants." : "You are not a member of any registered Team."}</div>`}</div>`;
 }
 
 function profilesPage() {
@@ -793,7 +945,7 @@ const editorPage = () => formPage(["closeEditor()", "Certificate Profiles"], "Ne
 
 // ---------- request Grant (full page) ----------
 let rq = null;
-function newRq() { const p = S.profiles[0], t = me().teams[0]; return { team: t, names: "", profile: p?.name || "", reason: "", tickets: "", cn: "", org: p?.orgs[0] || "", contacts: teamContacts(t).join("\n") }; }
+function newRq() { const p = S.profiles[0], t = me().teams[0]; return { team: t, names: "", profile: p?.name || "", justification: "", tickets: "", cn: "", org: p?.orgs[0] || "", contacts: teamContacts(t).join("\n") }; }
 function openRequest() { rq = newRq(); page = "requestGrant"; closeAll(); }
 function leaveRequest() { rq = null; page = "grants"; closeAll(); }
 function setRq(k, val, full) {
@@ -827,7 +979,7 @@ function renderRq() {
   if (!prof.name) errs.push("Choose a Certificate Profile.");
   if (!rows.length) errs.push("Enter at least one name.");
   if (rows.some(r => r.st === "err")) errs.push("Fix the names marked in red.");
-  if (!rq.reason.trim()) errs.push("Add a justification for IT-Security.");
+  if (!rq.justification.trim()) errs.push("Add a justification for IT-Security.");
   const tks = parseTickets(rq.tickets), badT = tks.filter(k => !ticketOk(k));
   if (TICKETS.required && !tks.length) errs.push(`Link at least one ${TICKETS.system} ticket.`);
   if (badT.length) errs.push(`Not a ${TICKETS.system} key: ${badT.join(", ")} (expected e.g. SHOP-123)`);
@@ -853,7 +1005,7 @@ function renderRq() {
 function requestPage() {
   const zones = S.zones.filter(z => z.team === rq.team).map(z => z.name), prof = profOf(rq.profile);
   const form = `<div class="form-sec"><div class="form-sec-t">Team and names</div>
-      <label>Team</label>${me().teams.length > 1 ? `<select onchange="setRq('team', this.value, true)">${me().teams.map(t => `<option ${t === rq.team ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>` : `<input value="${esc(rq.team)}" readonly>`}
+      <label>Team</label>${me().teams.length > 1 ? `<select onchange="setRq('team', this.value, true)">${me().teams.map(t => `<option value="${esc(t)}" ${t === rq.team ? "selected" : ""}>${esc(teamName(t))}</option>`).join("")}</select>` : `<input value="${esc(teamName(rq.team))}" readonly>`}
       <label>DNS names</label><textarea class="mono" style="height:110px" placeholder="app.${esc(zones[0] || "example.corp")}&#10;admin.${esc(zones[0] || "example.corp")}" oninput="setRq('names', this.value)">${esc(rq.names)}</textarea>
       <div class="hint">One per line. Team ${esc(rq.team)} owns: ${zones.map(z => `<span class="chip">${esc(z)}</span>`).join(" ") || "no Zones yet"}</div></div>
     <div class="form-sec"><div class="form-sec-t">Certificate Profile</div><div class="form-sec-d">The rules every certificate under this Grant must satisfy.</div>
@@ -864,9 +1016,9 @@ function requestPage() {
         <div><label>Organization (O)</label><select onchange="setRq('org', this.value)">${prof && prof.orgs.length ? prof.orgs.map(o => `<option ${o === rq.org ? "selected" : ""}>${esc(o)}</option>`).join("") : `<option value="">No Organization</option>`}</select><div class="hint">${prof ? `Allowed by Profile ${esc(prof.name)}.` : ""}</div></div></div></div>
     <div class="form-sec"><div class="form-sec-t">Notifications</div>
       <label>E-mail addresses</label><textarea style="height:76px" placeholder="team@example.corp" oninput="setRq('contacts', this.value)">${esc(rq.contacts)}</textarea>
-      <div class="hint">One per line, at least one. Prefilled from Team ${esc(rq.team)}'s latest Grant. Use a shared mailbox, not only personal addresses.</div></div>
+      <div class="hint">One per line, at least one. Prefilled from Team ${esc(teamName(rq.team))}'s Default Notification Addresses${teamContacts(rq.team).length ? "" : " (none set yet)"}. Use a shared mailbox, not only personal addresses.</div></div>
     <div class="form-sec"><div class="form-sec-t">Justification</div>
-      <label>What is this for?</label><textarea placeholder="e.g. New GitLab instance for the platform team, replaces git-old" oninput="setRq('reason', this.value)">${esc(rq.reason)}</textarea>
+      <label>What is this for?</label><textarea placeholder="e.g. New GitLab instance for the platform team, replaces git-old" oninput="setRq('justification', this.value)">${esc(rq.justification)}</textarea>
       <div class="hint">Shown to IT-Security with the request.</div>
       <label>${esc(TICKETS.system)} tickets ${TICKETS.required ? "" : '<span class="faint" style="font-weight:400">(optional)</span>'}</label><input class="mono" placeholder="e.g. SHOP-123, SEC-45" value="${esc(rq.tickets)}" oninput="setRq('tickets', this.value)">
       <div class="hint">Separate several keys with commas. Linked from the Grant, the approval queue and the audit log.</div></div>`;
@@ -893,7 +1045,8 @@ function renderZf() {
         const hit = S.grants.filter(g => g.status === "approved" && g.team === parent.team && g.names.some(n => inZone(n.replace(/^\*\./, ""), name)));
         if (hit.length) out.push(["warn", "alert", `${hit.length} active Grant(s) of Team ${parent.team} contain names below ${name}: ${hit.map(g => g.id).join(", ")}. Their renewals will fail once the Zone moves.`]);
       } else if (parent && team) out.push(["info", "globe", `Team ${team} already owns this name through ${parent.name}. Assigning it changes nothing.`]);
-      if (team && !allTeams().includes(team)) out.push(["info", "plus", `Team ${team} does not own any Zone yet.`]);
+      if (team && !allTeams().includes(team)) { out.push(["err", "alert", `Team ${team} is not registered or is archived. Register it on the Teams page first.`]); ok = false; }
+      else if (team && !S.zones.some(z => z.team === team)) out.push(["info", "plus", `Team ${teamName(team)} does not own any Zone yet.`]);
       const anc = []; for (let p = parent; p; p = ownerOf(p.name, p.name)) anc.unshift(p);
       const row = (n, t, i, isNew) => `<div class="tree-row ${isNew ? "new" : ""}" style="padding-left:${12 + i * 20}px">${i ? '<span class="faint">&#9492;</span>' : ""}<span class="mono">${esc(n)}</span><span class="sp"></span><span class="muted">${t ? "Team " + esc(t) : '<span class="faint">no Team yet</span>'}</span>${isNew ? '<span class="ver">New</span>' : ""}</div>`;
       tree = `<div class="tree">${anc.map((z, i) => row(z.name, z.team, i)).join("")}${row(name, team, anc.length, true)}${kids.map(z => row(z.name, z.team, anc.length + 1)).join("")}</div>`;
@@ -910,8 +1063,8 @@ function assignPage() {
       <label>DNS name</label><input class="mono" placeholder="payments.example.corp" value="${esc(zf.name)}" oninput="setZf('name', this.value)">
       <div class="hint">The Team can request Grants for this name and every name below it, unless a more specific Zone belongs to someone else.</div></div>
     <div class="form-sec"><div class="form-sec-t">Owner</div>
-      <label>Team</label><input list="teamList" placeholder="Choose or type a Team" value="${esc(zf.team)}" oninput="setZf('team', this.value)"><datalist id="teamList">${allTeams().map(t => `<option value="${esc(t)}">`).join("")}</datalist>
-      <div class="hint">Existing Teams: ${allTeams().map(t => `<a href="#" class="lnk" onclick="zf.team='${jsq(t)}';render();return false">${esc(t)}</a>`).join(", ") || "none yet"}. A Team can own several Zones. Members join a Team through the identity provider group still-certs-team-&lt;team&gt;.</div></div>`;
+      <label>Team</label><select onchange="setZf('team', this.value)"><option value="">Choose a Team</option>${allTeams().map(t => `<option value="${esc(t)}" ${t === zf.team ? "selected" : ""}>${esc(teamName(t))} (${esc(t)})</option>`).join("")}</select>
+      <div class="hint">${allTeams().length ? "Registered, non-archived Teams. " : `No Teams registered yet. <a href="#" class="lnk" onclick="page='teams';zf=null;closeAll();return false">Register one</a> first. `}A Team can own several Zones. Members join a Team through its member group in the identity provider.</div></div>`;
   return formPage(["leaveAssign()", "Zones"], "Assign Zone", "Give a Team ownership of a DNS name and everything below it.",
     form, "zfSummary", `<button onclick="leaveAssign()">Cancel</button><button class="primary" id="zfSave" onclick="A.assignZone(zf.name, zf.team)">Assign Zone</button>`);
 }
@@ -920,14 +1073,23 @@ function assignPage() {
 async function verifyAudit() {
   try { S.verify = await api("/audit/verify"); render(); toast(S.verify.valid ? "Hash chain verified" : "Hash chain verification failed", !S.verify.valid); } catch (e) { fail(e); }
 }
-function exportAudit() {
-  saveBlob(`still-certs-audit-${new Date().toISOString().slice(0, 10)}.json`, new Blob([JSON.stringify([...S.audit].reverse().map(({ t, ...e }) => e), null, 2)], { type: "application/json" }));
+async function moreAudit() {
+  if (!S.auditNext || moreAudit.busy) return; moreAudit.busy = true; render();
+  try { const d = await api(pageUrl("/audit", 500, S.auditNext)); S.audit.push(...(d?.items || []).map(mapEvent)); S.auditNext = d?.next || ""; } catch (e) { fail(e); }
+  moreAudit.busy = false; render();
+}
+async function exportAudit() {
+  try {
+    const all = S.auditNext ? await apiAll("/audit") : S.audit.map(({ t, ...e }) => e);
+    saveBlob(`still-certs-audit-${new Date().toISOString().slice(0, 10)}.json`, new Blob([JSON.stringify([...all].reverse(), null, 2)], { type: "application/json" }));
+  } catch (e) { fail(e); }
 }
 function auditSubject(s) {
   const i = s.indexOf(":"), k = s.slice(0, i), id = s.slice(i + 1);
   if (k === "grant") return `${link("grant", id, s)} ${tickets(grant(id)?.tickets)}`;
   if (k === "certificate") return link("cert", id, s);
   if (k === "profile" && profOf(id)) return link("profile", id, s);
+  if (k === "team" && teamOf(id)) return link("team", id, s);
   return esc(s);
 }
 function auditPage() {
@@ -938,14 +1100,16 @@ function auditPage() {
   return `<div class="page-head"><div><h1>Audit log</h1><p>Every decision and state change, tamper-evident.</p></div><button onclick="exportAudit()">${ic("download")}Export</button></div>
     ${banner}
     <div class="card"><table><tr><th>#</th><th>Time</th><th>Actor</th><th>Action</th><th>Subject</th></tr>
-    ${list.map(e => `<tr><td class="faint">${e.seq}</td><td class="muted" style="white-space:nowrap">${fmt(e.t)}<div class="faint" style="font-size:12px">${timeOnly(e.t)}</div></td><td>${e.actor.startsWith("acme-account:") ? link("machine", e.actor.slice(13), "ACME account " + e.actor.slice(13)) : who(e.actor)}</td>
-      <td>${esc(ACTIONS[e.action] || e.action)}${e.details?.comment ? `<div class="faint" style="font-size:12px">"${esc(e.details.comment)}"</div>` : ""}</td><td class="mono muted">${auditSubject(e.subject)}</td></tr>`).join("")}</table>
-    ${list.length ? "" : `<div class="empty">No events${q ? " match" : ""}.</div>`}</div>`;
+    ${list.map(e => `<tr><td class="faint">${e.seq}</td><td class="muted" style="white-space:nowrap">${fmt(e.t)}<div class="faint" style="font-size:12px">${timeOnly(e.t)}</div></td><td>${e.actor.startsWith("acme-account:") ? link("machine", e.actor.slice(13), "Machine " + machineName(e.actor.slice(13))) : who(e.actor)}</td>
+      <td>${esc(ACTIONS[e.action] || e.action)}${evDetails(e) ? `<div class="faint" style="font-size:12px">${esc(evDetails(e))}</div>` : ""}${e.details?.comment ? `<div class="faint" style="font-size:12px">"${esc(e.details.comment)}"</div>` : ""}</td><td class="mono muted">${auditSubject(e.subject)}</td></tr>`).join("")}</table>
+    ${list.length ? "" : `<div class="empty">No events${q ? " match" : ""}${q && S.auditNext ? " among the loaded events" : ""}.</div>`}
+    <div class="toolbar" style="border-top:1px solid var(--border);border-bottom:0"><span class="faint" style="font-size:12.5px">${S.audit.length} event${S.audit.length === 1 ? "" : "s"} loaded${S.auditNext ? ", older events available" : ", all events shown"}</span>
+      ${S.auditNext ? `<button style="margin-left:auto" ${moreAudit.busy ? "disabled" : ""} onclick="moreAudit()">${moreAudit.busy ? "Loading" : "Load older events"}</button>` : ""}</div></div>`;
 }
 
 // ---------- shell ----------
-const ROUTES = { grants: "grants", approvals: "approvals", certs: "certificates", zones: "zones", profiles: "profiles", audit: "audit", requestGrant: "grants/new", profileEdit: "profiles/new", assignZone: "zones/new" };
-const DRAWER_HOME = { grant: "grants", cert: "certs", machine: "certs", profile: "profiles" };
+const ROUTES = { grants: "grants", approvals: "approvals", certs: "certificates", teams: "teams", zones: "zones", profiles: "profiles", audit: "audit", requestGrant: "grants/new", profileEdit: "profiles/new", assignZone: "zones/new" };
+const DRAWER_HOME = { grant: "grants", cert: "certs", machine: "certs", profile: "profiles", team: "teams" };
 function fromHash(initial) {
   const h = decodeURIComponent(location.hash.replace(/^#\/?/, "")), i = h.indexOf("/"), kind = h.slice(0, i), id = h.slice(i + 1);
   modal = null; errMsg = "";
@@ -959,7 +1123,7 @@ function toHash() { return "#/" + (drawer ? `${drawer.kind}/${encodeURIComponent
 function Console() {
   const pending = S.grants.filter(g => g.status === "pending").length;
   const nav = [["grants", "Grants", "grants"], ...(me().approver ? [["approvals", "Approvals", "inbox", pending]] : []), ["certs", "Certificates", "cert"]];
-  const gov = [["zones", "Zones", "globe"], ["profiles", "Certificate Profiles", "sliders"], ...(canAudit() ? [["audit", "Audit log", "log"]] : [])];
+  const gov = [["teams", "Teams", "users"], ["zones", "Zones", "globe"], ["profiles", "Certificate Profiles", "sliders"], ...(canAudit() ? [["audit", "Audit log", "log"]] : [])];
   const PARENT = { profileEdit: "profiles", requestGrant: "grants", assignZone: "zones" };
   if (page === "requestGrant" && !rq && me().teams.length) rq = newRq();
   if (page === "assignZone" && !zf && me().approver) zf = { name: "", team: "" };
@@ -967,8 +1131,8 @@ function Console() {
   if ((page === "profileEdit" && !ed) || (page === "requestGrant" && !(rq && me().teams.includes(rq.team))) || (page === "assignZone" && !zf)) page = PARENT[page];
   if (!PARENT[page] && !nav.concat(gov).some(n => n[0] === page)) page = "grants";
   const navLink = ([k, l, icon, n]) => `<a href="#/${ROUTES[k]}" class="${page === k || PARENT[page] === k ? "on" : ""}" onclick="page='${k}';filter='all';ed=null;rq=null;zf=null;closeAll();return false">${ic(icon)}${l}${n ? `<span class="count">${n}</span>` : ""}</a>`;
-  const title = { grants: "Grants", approvals: "Approvals", certs: "Certificates", zones: "Zones", profiles: "Certificate Profiles", profileEdit: "Certificate Profiles", requestGrant: "Grants", assignZone: "Zones", audit: "Audit log" }[page];
-  const body = { grants: () => grantsPage(false), approvals: () => grantsPage(true), certs: certsPage, zones: zonesPage, profiles: profilesPage, profileEdit: editorPage, requestGrant: requestPage, assignZone: assignPage, audit: auditPage }[page]();
+  const title = { grants: "Grants", approvals: "Approvals", certs: "Certificates", teams: "Teams", zones: "Zones", profiles: "Certificate Profiles", profileEdit: "Certificate Profiles", requestGrant: "Grants", assignZone: "Zones", audit: "Audit log" }[page];
+  const body = { grants: () => grantsPage(false), approvals: () => grantsPage(true), certs: certsPage, teams: teamsPage, zones: zonesPage, profiles: profilesPage, profileEdit: editorPage, requestGrant: requestPage, assignZone: assignPage, audit: auditPage }[page]();
   const roles = [me().approver && "IT-Security", me().auditor && "Auditor", me().admin && "Admin"].filter(Boolean);
   const sub = [me().teams.length ? `Team${me().teams.length > 1 ? "s" : ""} ${me().teams.join(", ")}` : "", ...roles].filter(Boolean).join(" · ") || "No Team";
   return `<div class="shell theme-light"><nav class="side"><div class="brand"><span class="logo">${ic("shield", 17)}</span>still-certs</div>

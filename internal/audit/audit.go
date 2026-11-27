@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hendrikstill/still-certs/internal/clock"
+	"github.com/hendrikstill/still-certs/internal/paging"
 	"github.com/hendrikstill/still-certs/internal/store"
 )
 
@@ -58,23 +59,29 @@ func chainHash(prev string, e Event) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (l *Log) List(ctx context.Context) ([]Event, error) {
-	rows, err := l.db.QueryContext(ctx, `SELECT seq, time, actor, action, subject, details FROM audit_events ORDER BY seq`)
+// List returns a page of events, newest first, limited to those matching the SQL condition scope when given.
+func (l *Log) List(ctx context.Context, page paging.Request, scope string, scopeArgs ...any) (paging.Page[Event], error) {
+	cond, args, tail := page.SQL("seq", "")
+	if scope != "" {
+		cond += " AND (" + scope + ")"
+		args = append(args, scopeArgs...)
+	}
+	rows, err := l.db.QueryContext(ctx, `SELECT seq, time, actor, action, subject, details FROM audit_events WHERE `+cond+tail, args...)
 	if err != nil {
-		return nil, err
+		return paging.Page[Event]{}, err
 	}
 	defer rows.Close()
-	events := []Event{}
+	var events []Event
 	for rows.Next() {
 		var e Event
 		var d string
 		if err := rows.Scan(&e.Seq, &e.Time, &e.Actor, &e.Action, &e.Subject, &d); err != nil {
-			return nil, err
+			return paging.Page[Event]{}, err
 		}
 		e.Details = json.RawMessage(d)
 		events = append(events, e)
 	}
-	return events, rows.Err()
+	return paging.Finish(page, events, func(e Event) paging.Key { return paging.Key{K: e.Seq} }), rows.Err()
 }
 
 type Verification struct {

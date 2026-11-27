@@ -54,7 +54,7 @@ func TestUsersSeeWhoTheyAreAndTheGrantsTheyMayRead(t *testing.T) {
 
 	ids := func(token, query string) []string {
 		var gs []grant
-		e.call(token, "GET", "/api/v1/grants"+query, nil, http.StatusOK, &gs)
+		e.list(token, "/api/v1/grants"+query, &gs)
 		var out []string
 		for _, g := range gs {
 			out = append(out, g.ID)
@@ -72,7 +72,7 @@ func TestUsersSeeWhoTheyAreAndTheGrantsTheyMayRead(t *testing.T) {
 	}
 
 	var profiles []profileReq
-	e.call(e.member("shop"), "GET", "/api/v1/profiles", nil, http.StatusOK, &profiles)
+	e.list(e.member("shop"), "/api/v1/profiles", &profiles)
 	if len(profiles) != 1 || profiles[0].Name != "web" {
 		t.Errorf("profiles %+v", profiles)
 	}

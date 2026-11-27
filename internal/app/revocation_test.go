@@ -43,7 +43,7 @@ func TestTeamRevokesOwnCertificateAndItAppearsOnTheCRL(t *testing.T) {
 	var certs []struct {
 		Serial string `json:"serial"`
 	}
-	e.call(e.member("shop"), "GET", "/api/v1/grants/"+g.ID+"/certificates", nil, http.StatusOK, &certs)
+	e.list(e.member("shop"), "/api/v1/certificates?grant="+g.ID, &certs)
 	if len(certs) != 1 || certs[0].Serial != serial {
 		t.Fatalf("certificates %+v, want serial %s", certs, serial)
 	}
@@ -58,7 +58,7 @@ func TestTeamRevokesOwnCertificateAndItAppearsOnTheCRL(t *testing.T) {
 	var listed []struct {
 		Reason string `json:"reason"`
 	}
-	e.call(e.member("shop"), "GET", "/api/v1/grants/"+g.ID+"/certificates", nil, http.StatusOK, &listed)
+	e.list(e.member("shop"), "/api/v1/certificates?grant="+g.ID, &listed)
 	if len(listed) != 1 || listed[0].Reason != "keyCompromise" {
 		t.Errorf("listed revocation reason %+v, want keyCompromise", listed)
 	}
@@ -91,7 +91,7 @@ func TestAuditLogIsReadableByAuditorsAndDetectsTampering(t *testing.T) {
 	var events []struct {
 		Action string `json:"action"`
 	}
-	e.call(e.auditor(), "GET", "/api/v1/audit", nil, http.StatusOK, &events)
+	e.list(e.auditor(), "/api/v1/audit", &events)
 	seen := map[string]bool{}
 	for _, ev := range events {
 		seen[ev.Action] = true
@@ -136,7 +136,7 @@ func TestGrantRevocationAuditsEachCertificateAndAccount(t *testing.T) {
 		Action  string `json:"action"`
 		Subject string `json:"subject"`
 	}
-	e.call(e.auditor(), "GET", "/api/v1/audit", nil, http.StatusOK, &events)
+	e.list(e.auditor(), "/api/v1/audit", &events)
 	var certRevoked, accountDeactivated bool
 	for _, ev := range events {
 		certRevoked = certRevoked || (ev.Action == "certificate.revoked" && ev.Subject == "certificate:"+leaf.SerialNumber.Text(16))

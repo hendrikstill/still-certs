@@ -36,26 +36,26 @@ func TestGrantSubjectAndMetadataAreRecordedAndIssued(t *testing.T) {
 
 	var g struct {
 		grant
-		CommonName   string   `json:"commonName"`
-		Organization string   `json:"organization"`
-		Reason       string   `json:"reason"`
-		Contacts     []string `json:"contacts"`
-		Tickets      []struct {
+		CommonName    string   `json:"commonName"`
+		Organization  string   `json:"organization"`
+		Justification string   `json:"justification"`
+		Contacts      []string `json:"contacts"`
+		Tickets       []struct {
 			Key string `json:"key"`
 			URL string `json:"url"`
 		} `json:"tickets"`
 	}
 	e.call(e.member("shop"), "POST", "/api/v1/grants", map[string]any{
 		"team": "shop", "profile": "shop-web",
-		"names":        []string{"www.shop.corp", "api.shop.corp"},
-		"commonName":   "api.shop.corp",
-		"organization": "Example Shop GmbH",
-		"contacts":     []string{"ops@shop.corp", "Lead@Shop.corp"},
-		"tickets":      []string{"shop-123"},
-		"reason":       "Checkout API goes public",
+		"names":         []string{"www.shop.corp", "api.shop.corp"},
+		"commonName":    "api.shop.corp",
+		"organization":  "Example Shop GmbH",
+		"contacts":      []string{"ops@shop.corp", "Lead@Shop.corp"},
+		"tickets":       []string{"shop-123"},
+		"justification": "Checkout API goes public",
 	}, http.StatusCreated, &g)
-	if g.Reason != "Checkout API goes public" {
-		t.Errorf("reason %q", g.Reason)
+	if g.Justification != "Checkout API goes public" {
+		t.Errorf("justification %q", g.Justification)
 	}
 	if g.CommonName != "api.shop.corp" || g.Organization != "Example Shop GmbH" {
 		t.Errorf("subject CN=%q O=%q", g.CommonName, g.Organization)
@@ -130,7 +130,7 @@ func TestProfilesExposeDescriptionSuffixesAndOrganizations(t *testing.T) {
 		AllowedSuffixes []string `json:"allowedSuffixes"`
 		Organizations   []string `json:"organizations"`
 	}
-	e.call(e.member("shop"), "GET", "/api/v1/profiles", nil, http.StatusOK, &profs)
+	e.list(e.member("shop"), "/api/v1/profiles", &profs)
 	if len(profs) != 1 || profs[0].Description != "Public shop endpoints" ||
 		!slices.Equal(profs[0].AllowedSuffixes, []string{"shop.corp"}) || len(profs[0].Organizations) != 2 {
 		t.Errorf("profiles %+v", profs)

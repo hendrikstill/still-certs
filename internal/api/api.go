@@ -11,6 +11,7 @@ import (
 	"github.com/hendrikstill/still-certs/internal/audit"
 	"github.com/hendrikstill/still-certs/internal/governance"
 	"github.com/hendrikstill/still-certs/internal/identity"
+	"github.com/hendrikstill/still-certs/internal/paging"
 	"github.com/hendrikstill/still-certs/internal/policy"
 )
 
@@ -28,6 +29,12 @@ func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log) 
 	a.handle("GET /api/v1/me", a.me)
 	a.handle("GET /api/v1/profiles", a.listProfiles)
 	a.handle("POST /api/v1/profiles", a.createProfile)
+	a.handle("GET /api/v1/teams", a.listTeams)
+	a.handle("POST /api/v1/teams", a.registerTeam)
+	a.handle("GET /api/v1/teams/{id}", a.getTeam)
+	a.handle("PUT /api/v1/teams/{id}", a.updateTeam)
+	a.handle("PUT /api/v1/teams/{id}/notification-addresses", a.setTeamAddresses)
+	a.handle("POST /api/v1/teams/{id}/archive", a.archiveTeam)
 	a.handle("POST /api/v1/zones", a.assignZone)
 	a.handle("GET /api/v1/zones", a.listZones)
 	a.handle("GET /api/v1/grants", a.listGrants)
@@ -37,9 +44,12 @@ func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log) 
 	a.handle("POST /api/v1/grants/{id}/reject", a.rejectGrant)
 	a.handle("POST /api/v1/grants/{id}/revoke", a.revokeGrant)
 	a.handle("POST /api/v1/grants/{id}/eab-tokens", a.createEABToken)
-	a.handle("GET /api/v1/grants/{id}/certificates", a.listCertificates)
-	a.handle("GET /api/v1/grants/{id}/accounts", a.listMachines)
-	a.handle("GET /api/v1/accounts/{id}", a.getMachine)
+	a.handle("GET /api/v1/grants/{id}/activity", a.grantActivity)
+	a.handle("GET /api/v1/certificates", a.listCertificates)
+	a.handle("GET /api/v1/machines", a.listMachines)
+	a.handle("GET /api/v1/machines/{id}", a.getMachine)
+	a.handle("PATCH /api/v1/machines/{id}", a.labelMachine)
+	a.handle("POST /api/v1/machines/{id}/deactivate", a.deactivateMachine)
 	a.handle("GET /api/v1/certificates/{serial}", a.getCertificate)
 	a.mux.HandleFunc("GET /api/v1/certificates/{serial}/download", a.downloadCertificate)
 	a.handle("POST /api/v1/certificates/{serial}/revoke", a.revokeCertificate)
@@ -68,8 +78,15 @@ func (a *API) handle(pattern string, h handlerFunc) {
 // authenticate answers 401 itself when the request carries no valid ID token.
 func (a *API) authenticate(w http.ResponseWriter, r *http.Request) (identity.Principal, bool) {
 	p, err := a.auth.Authenticate(r)
-	if err != nil {
+	switch {
+	case errors.Is(err, identity.ErrGroupOverage):
+		writeJSON(w, http.StatusUnauthorized, errorBody{err.Error()})
+		return p, false
+	case errors.Is(err, identity.ErrUnauthenticated):
 		writeJSON(w, http.StatusUnauthorized, errorBody{"authentication required"})
+		return p, false
+	case err != nil:
+		writeError(w, r, err)
 		return p, false
 	}
 	return p, true
@@ -91,6 +108,8 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, errBadBody):
 		status = http.StatusBadRequest
+	case errors.Is(err, paging.ErrInvalid):
+		status = http.StatusUnprocessableEntity
 	case status == 0:
 		slog.Error("api request failed", "path", r.URL.Path, "err", err)
 		writeJSON(w, http.StatusInternalServerError, errorBody{"internal error"})
@@ -105,6 +124,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+func pageOf(r *http.Request) (paging.Request, error) {
+	return paging.Parse(r.URL.Query().Get("limit"), r.URL.Query().Get("cursor"))
+}
+
 // decode reads an optional JSON body into v.
 func decode(r *http.Request, v any) error {
 	err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(v)
@@ -115,28 +138,81 @@ func decode(r *http.Request, v any) error {
 }
 
 type me struct {
-	Subject  string   `json:"subject"`
-	Teams    []string `json:"teams"`
-	Approver bool     `json:"approver"`
-	Auditor  bool     `json:"auditor"`
-	Admin    bool     `json:"admin"`
+	Subject    string   `json:"subject"`
+	Teams      []string `json:"teams"`
+	AdminTeams []string `json:"adminTeams"`
+	Approver   bool     `json:"approver"`
+	Auditor    bool     `json:"auditor"`
+	Admin      bool     `json:"admin"`
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 func (a *API) me(r *http.Request, p identity.Principal) (int, any, error) {
-	teams := p.Teams
-	if teams == nil {
-		teams = []string{}
+	return http.StatusOK, me{p.Subject, nonNil(p.Teams), nonNil(p.AdminTeams), p.Approver, p.Auditor, p.Admin}, nil
+}
+
+func (a *API) registerTeam(r *http.Request, p identity.Principal) (int, any, error) {
+	var t governance.Team
+	if err := decode(r, &t); err != nil {
+		return 0, nil, err
 	}
-	return http.StatusOK, me{p.Subject, teams, p.Approver, p.Auditor, p.Admin}, nil
+	t, err := a.gov.RegisterTeam(r.Context(), p, t)
+	return http.StatusCreated, t, err
+}
+
+func (a *API) updateTeam(r *http.Request, p identity.Principal) (int, any, error) {
+	var t governance.Team
+	if err := decode(r, &t); err != nil {
+		return 0, nil, err
+	}
+	t, err := a.gov.UpdateTeam(r.Context(), p, r.PathValue("id"), t)
+	return http.StatusOK, t, err
+}
+
+func (a *API) listTeams(r *http.Request, p identity.Principal) (int, any, error) {
+	teams, err := a.gov.ListTeams(r.Context(), p)
+	return http.StatusOK, paging.All(teams), err
+}
+
+func (a *API) getTeam(r *http.Request, p identity.Principal) (int, any, error) {
+	t, err := a.gov.GetTeam(r.Context(), p, r.PathValue("id"))
+	return http.StatusOK, t, err
+}
+
+func (a *API) setTeamAddresses(r *http.Request, p identity.Principal) (int, any, error) {
+	var body struct {
+		Addresses []string `json:"addresses"`
+	}
+	if err := decode(r, &body); err != nil {
+		return 0, nil, err
+	}
+	t, err := a.gov.SetDefaultNotificationAddresses(r.Context(), p, r.PathValue("id"), body.Addresses)
+	return http.StatusOK, t, err
+}
+
+func (a *API) archiveTeam(r *http.Request, p identity.Principal) (int, any, error) {
+	t, err := a.gov.ArchiveTeam(r.Context(), p, r.PathValue("id"))
+	return http.StatusOK, t, err
 }
 
 func (a *API) listProfiles(r *http.Request, p identity.Principal) (int, any, error) {
 	profs, err := a.gov.ListProfiles(r.Context())
-	return http.StatusOK, profs, err
+	return http.StatusOK, paging.All(profs), err
 }
 
 func (a *API) listGrants(r *http.Request, p identity.Principal) (int, any, error) {
-	gs, err := a.gov.ListGrants(r.Context(), p, r.URL.Query().Get("status"))
+	page, err := pageOf(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	q := r.URL.Query()
+	gs, err := a.gov.ListGrants(r.Context(), p, governance.GrantFilter{Status: q.Get("status"), Team: q.Get("team")}, page)
 	return http.StatusOK, gs, err
 }
 
@@ -160,7 +236,7 @@ func (a *API) assignZone(r *http.Request, p identity.Principal) (int, any, error
 
 func (a *API) listZones(r *http.Request, p identity.Principal) (int, any, error) {
 	zones, err := a.gov.ListZones(r.Context(), p)
-	return http.StatusOK, zones, err
+	return http.StatusOK, paging.All(zones), err
 }
 
 func (a *API) requestGrant(r *http.Request, p identity.Principal) (int, any, error) {
@@ -204,23 +280,62 @@ func (a *API) revokeGrant(r *http.Request, p identity.Principal) (int, any, erro
 	return http.StatusOK, g, err
 }
 
+func (a *API) grantActivity(r *http.Request, p identity.Principal) (int, any, error) {
+	page, err := pageOf(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	events, err := a.gov.GrantActivity(r.Context(), p, r.PathValue("id"), page)
+	return http.StatusOK, events, err
+}
+
 func (a *API) createEABToken(r *http.Request, p identity.Principal) (int, any, error) {
 	tok, err := a.gov.CreateEABToken(r.Context(), p, r.PathValue("id"))
 	return http.StatusCreated, tok, err
 }
 
 func (a *API) listCertificates(r *http.Request, p identity.Principal) (int, any, error) {
-	certs, err := a.gov.ListCertificates(r.Context(), p, r.PathValue("id"))
+	page, err := pageOf(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	q := r.URL.Query()
+	certs, err := a.gov.ListCertificates(r.Context(), p, governance.CertificateFilter{Grant: q.Get("grant"), Machine: q.Get("machine"), Team: q.Get("team")}, page)
 	return http.StatusOK, certs, err
 }
 
 func (a *API) listMachines(r *http.Request, p identity.Principal) (int, any, error) {
-	ms, err := a.gov.ListMachines(r.Context(), p, r.PathValue("id"))
+	page, err := pageOf(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	q := r.URL.Query()
+	ms, err := a.gov.ListMachines(r.Context(), p, governance.MachineFilter{Grant: q.Get("grant"), Team: q.Get("team")}, page)
 	return http.StatusOK, ms, err
 }
 
 func (a *API) getMachine(r *http.Request, p identity.Principal) (int, any, error) {
 	m, err := a.gov.GetMachine(r.Context(), p, r.PathValue("id"))
+	return http.StatusOK, m, err
+}
+
+func (a *API) labelMachine(r *http.Request, p identity.Principal) (int, any, error) {
+	var body struct {
+		Label string `json:"label"`
+	}
+	if err := decode(r, &body); err != nil {
+		return 0, nil, err
+	}
+	m, err := a.gov.LabelMachine(r.Context(), p, r.PathValue("id"), body.Label)
+	return http.StatusOK, m, err
+}
+
+func (a *API) deactivateMachine(r *http.Request, p identity.Principal) (int, any, error) {
+	var d governance.MachineDeactivation
+	if err := decode(r, &d); err != nil {
+		return 0, nil, err
+	}
+	m, err := a.gov.DeactivateMachine(r.Context(), p, r.PathValue("id"), d)
 	return http.StatusOK, m, err
 }
 
@@ -259,7 +374,11 @@ func (a *API) listAudit(r *http.Request, p identity.Principal) (int, any, error)
 	if !canAudit(p) {
 		return 0, nil, &governance.Error{Kind: governance.KindForbidden, Msg: "audit log is restricted to Auditors, IT-Security and Admins"}
 	}
-	events, err := a.audit.List(r.Context())
+	page, err := pageOf(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	events, err := a.audit.List(r.Context(), page, "")
 	return http.StatusOK, events, err
 }
 

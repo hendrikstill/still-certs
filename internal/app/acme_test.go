@@ -104,7 +104,7 @@ func TestConcurrentFinalizeIssuesOneCertificate(t *testing.T) {
 	}
 	wg.Wait()
 	var certs []struct{}
-	e.call(e.member("shop"), "GET", "/api/v1/grants/"+g.ID+"/certificates", nil, http.StatusOK, &certs)
+	e.list(e.member("shop"), "/api/v1/certificates?grant="+g.ID, &certs)
 	if len(certs) != 1 {
 		t.Errorf("one order produced %d certificates", len(certs))
 	}

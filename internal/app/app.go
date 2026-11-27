@@ -43,13 +43,13 @@ type Config struct {
 type TicketConfig = policy.TicketSystem
 
 type OIDCConfig struct {
-	Issuer          string   `yaml:"issuer"`
-	ClientID        string   `yaml:"clientID"`
-	GroupsClaim     string   `yaml:"groupsClaim"`
-	TeamGroupPrefix string   `yaml:"teamGroupPrefix"`
-	ApproverGroups  []string `yaml:"approverGroups"`
-	AdminGroups     []string `yaml:"adminGroups"`
-	AuditorGroups   []string `yaml:"auditorGroups"`
+	Issuer      string `yaml:"issuer"`
+	ClientID    string `yaml:"clientID"`
+	GroupsClaim string `yaml:"groupsClaim"`
+	// Role groups are exact values of the groups claim. Team groups are registered per Team.
+	ApproverGroups []string `yaml:"approverGroups"`
+	AdminGroups    []string `yaml:"adminGroups"`
+	AuditorGroups  []string `yaml:"auditorGroups"`
 }
 
 // CAConfig selects how the Internal CA is set up. Mode "import" (default) loads an Issuing CA signed
@@ -126,13 +126,13 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		a.db.Close()
 		return nil, fmt.Errorf("certificate authority: %w", err)
 	}
-	auth, err := identity.New(ctx, identity.Config(cfg.OIDC), a.clock)
+	log := audit.New(a.db, a.clock)
+	a.gov = governance.New(a.db, log, a.clock, sealer, a.ca, base, cfg.Tickets)
+	auth, err := identity.New(ctx, identity.Config(cfg.OIDC), a.clock, a.gov)
 	if err != nil {
 		a.db.Close()
 		return nil, fmt.Errorf("oidc: %w", err)
 	}
-	log := audit.New(a.db, a.clock)
-	a.gov = governance.New(a.db, log, a.clock, sealer, a.ca, base, cfg.Tickets)
 
 	mux := http.NewServeMux()
 	mux.Handle("/acme/", acme.New(a.gov, a.db, a.clock, base))

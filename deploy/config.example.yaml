@@ -12,7 +12,6 @@ oidc:
   issuer: "https://login.example.corp/realms/corp"
   clientID: "still-certs"
   groupsClaim: "groups"
-  teamGroupPrefix: "still-certs-team-"
   approverGroups: ["it-security"]
   adminGroups: ["still-certs-admins"]
   auditorGroups: ["auditors"]

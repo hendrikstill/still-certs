@@ -14,34 +14,47 @@ import (
 )
 
 type Config struct {
-	Issuer          string
-	ClientID        string
-	GroupsClaim     string
-	TeamGroupPrefix string
-	ApproverGroups  []string
-	AdminGroups     []string
-	AuditorGroups   []string
+	Issuer         string
+	ClientID       string
+	GroupsClaim    string
+	ApproverGroups []string
+	AdminGroups    []string
+	AuditorGroups  []string
+}
+
+// Directory maps the group values in a token to registered Teams.
+type Directory interface {
+	// TeamsOf returns the Teams whose member group or Team Admin group is among groups.
+	TeamsOf(ctx context.Context, subject string, groups []string) (member, admin []string, err error)
 }
 
 // Principal is an authenticated user. Team membership is read live from the token.
 type Principal struct {
-	Subject  string
-	Teams    []string
-	Approver bool
-	Admin    bool
-	Auditor  bool
+	Subject string
+	// Teams includes the Teams the user administers.
+	Teams      []string
+	AdminTeams []string
+	Approver   bool
+	Admin      bool
+	Auditor    bool
 }
 
-func (p Principal) MemberOf(team string) bool { return slices.Contains(p.Teams, team) }
+func (p Principal) MemberOf(team string) bool    { return slices.Contains(p.Teams, team) }
+func (p Principal) TeamAdminOf(team string) bool { return slices.Contains(p.AdminTeams, team) }
 
 var ErrUnauthenticated = errors.New("unauthenticated")
+
+// ErrGroupOverage means the identity provider left out the user's groups because there are too many.
+var ErrGroupOverage = errors.New("your identity provider sent a group overage instead of your groups; " +
+	"configure the Entra ID app registration to emit only groups assigned to the application")
 
 type Authenticator struct {
 	verifier *oidc.IDTokenVerifier
 	cfg      Config
+	dir      Directory
 }
 
-func New(ctx context.Context, cfg Config, c clock.Clock) (*Authenticator, error) {
+func New(ctx context.Context, cfg Config, c clock.Clock, dir Directory) (*Authenticator, error) {
 	provider, err := oidc.NewProvider(context.WithoutCancel(ctx), cfg.Issuer)
 	if err != nil {
 		return nil, err
@@ -49,7 +62,7 @@ func New(ctx context.Context, cfg Config, c clock.Clock) (*Authenticator, error)
 	if cfg.GroupsClaim == "" {
 		cfg.GroupsClaim = "groups"
 	}
-	return &Authenticator{verifier: provider.Verifier(&oidc.Config{ClientID: cfg.ClientID, Now: c.Now}), cfg: cfg}, nil
+	return &Authenticator{verifier: provider.Verifier(&oidc.Config{ClientID: cfg.ClientID, Now: c.Now}), cfg: cfg, dir: dir}, nil
 }
 
 func (a *Authenticator) Authenticate(r *http.Request) (Principal, error) {
@@ -65,6 +78,9 @@ func (a *Authenticator) Authenticate(r *http.Request) (Principal, error) {
 	if err := tok.Claims(&claims); err != nil {
 		return Principal{}, ErrUnauthenticated
 	}
+	if names, ok := claims["_claim_names"].(map[string]any); ok && names[a.cfg.GroupsClaim] != nil {
+		return Principal{}, ErrGroupOverage
+	}
 	var groups []string
 	if list, ok := claims[a.cfg.GroupsClaim].([]any); ok {
 		for _, g := range list {
@@ -74,10 +90,10 @@ func (a *Authenticator) Authenticate(r *http.Request) (Principal, error) {
 		}
 	}
 	p := Principal{Subject: tok.Subject}
+	if p.Teams, p.AdminTeams, err = a.dir.TeamsOf(r.Context(), p.Subject, groups); err != nil {
+		return Principal{}, err
+	}
 	for _, g := range groups {
-		if team, ok := strings.CutPrefix(g, a.cfg.TeamGroupPrefix); ok && a.cfg.TeamGroupPrefix != "" && team != "" {
-			p.Teams = append(p.Teams, team)
-		}
 		p.Approver = p.Approver || slices.Contains(a.cfg.ApproverGroups, g)
 		p.Admin = p.Admin || slices.Contains(a.cfg.AdminGroups, g)
 		p.Auditor = p.Auditor || slices.Contains(a.cfg.AuditorGroups, g)

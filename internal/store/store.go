@@ -134,6 +134,32 @@ var migrations = []string{
 	 ALTER TABLE certificates ADD COLUMN renewal_of TEXT NOT NULL DEFAULT '';
 	 ALTER TABLE certificates ADD COLUMN source_ip TEXT NOT NULL DEFAULT '';
 	 ALTER TABLE certificates ADD COLUMN user_agent TEXT NOT NULL DEFAULT '';`,
+	// Teams become registered; existing Team names are kept but have no group until an Approver maps one.
+	`CREATE TABLE teams (
+		id TEXT PRIMARY KEY,
+		display_name TEXT NOT NULL,
+		member_group TEXT NOT NULL DEFAULT '',
+		admin_group TEXT NOT NULL DEFAULT '',
+		default_addresses TEXT NOT NULL DEFAULT '[]',
+		created_at INTEGER NOT NULL,
+		archived_at INTEGER
+	);
+	 INSERT INTO teams (id, display_name, created_at) SELECT team, team, CAST(strftime('%s', 'now') AS INTEGER) * 1000000000 FROM (SELECT team FROM zones UNION SELECT team FROM grants);
+	 CREATE TABLE team_members_seen (
+		team TEXT NOT NULL REFERENCES teams(id),
+		subject TEXT NOT NULL,
+		last_seen_at INTEGER NOT NULL,
+		PRIMARY KEY (team, subject)
+	);
+	 ALTER TABLE grants RENAME COLUMN reason TO justification;
+	 ALTER TABLE grants ADD COLUMN decided_at INTEGER;
+	 ALTER TABLE grants ADD COLUMN revoked_at INTEGER;
+	 UPDATE grants SET
+		decided_at = (SELECT CAST(strftime('%s', time) AS INTEGER) * 1000000000 FROM audit_events
+			WHERE subject = 'grant:' || grants.id AND action IN ('grant.approved', 'grant.rejected') ORDER BY seq DESC LIMIT 1),
+		revoked_at = (SELECT CAST(strftime('%s', time) AS INTEGER) * 1000000000 FROM audit_events
+			WHERE subject = 'grant:' || grants.id AND action = 'grant.revoked' ORDER BY seq DESC LIMIT 1);
+	 ALTER TABLE acme_accounts ADD COLUMN label TEXT NOT NULL DEFAULT '';`,
 }
 
 func migrate(db *sql.DB) error {

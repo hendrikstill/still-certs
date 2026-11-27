@@ -87,12 +87,12 @@ func TestIssuanceAndMachinesAreTraceable(t *testing.T) {
 	}
 
 	var ms []machine
-	e.call(e.member("shop"), "GET", "/api/v1/grants/"+g.ID+"/accounts", nil, http.StatusOK, &ms)
+	e.list(e.member("shop"), "/api/v1/machines?grant="+g.ID, &ms)
 	if len(ms) != 1 || ms[0].ID != i2.AccountID {
 		t.Fatalf("machines %+v", ms)
 	}
 	var m machine
-	e.call(e.member("shop"), "GET", "/api/v1/accounts/"+i2.AccountID, nil, http.StatusOK, &m)
+	e.call(e.member("shop"), "GET", "/api/v1/machines/"+i2.AccountID, nil, http.StatusOK, &m)
 	thumb, _ := acme.JWKThumbprint(c.Key.Public())
 	switch {
 	case m.GrantID != g.ID || m.Team != "shop" || m.Status != "valid":
@@ -106,8 +106,10 @@ func TestIssuanceAndMachinesAreTraceable(t *testing.T) {
 	case len(m.Certificates) != 2 || m.Certificates[0].Serial != s2 || m.Certificates[1].Serial != s1:
 		t.Errorf("certificate history %+v, want newest first [%s %s]", m.Certificates, s2, s1)
 	}
-	e.call(e.member("other"), "GET", "/api/v1/accounts/"+m.ID, nil, http.StatusNotFound, nil)
-	e.call(e.member("other"), "GET", "/api/v1/grants/"+g.ID+"/accounts", nil, http.StatusNotFound, nil)
+	e.call(e.member("other"), "GET", "/api/v1/machines/"+m.ID, nil, http.StatusNotFound, nil)
+	if e.list(e.member("other"), "/api/v1/machines?grant="+g.ID, &ms); len(ms) != 0 {
+		t.Errorf("other team sees machines %+v", ms)
+	}
 }
 
 func TestACertificateForOtherNamesIsNotARenewal(t *testing.T) {
@@ -139,5 +141,106 @@ func TestACertificateForOtherNamesIsNotARenewal(t *testing.T) {
 	}
 	if got := detail(renewed); got.RenewalOf != www {
 		t.Errorf("renewed www certificate renewalOf %q, want %s", got.RenewalOf, www)
+	}
+}
+
+func TestTeamMembersLabelMachinesAndSeeTheirAccountKey(t *testing.T) {
+	e := newEnv(t)
+	g := e.approvedGrant("shop", "shop.corp", "www.shop.corp")
+	e.enroll("shop", g.ID)
+	var ms []struct {
+		ID    string         `json:"id"`
+		Label string         `json:"label"`
+		JWK   map[string]any `json:"jwk"`
+	}
+	e.list(e.member("shop"), "/api/v1/machines?grant="+g.ID, &ms)
+	if len(ms) != 1 || ms[0].JWK["kty"] != "EC" || ms[0].JWK["x"] == nil {
+		t.Fatalf("machine key not shown: %+v", ms)
+	}
+	path := "/api/v1/machines/" + ms[0].ID
+
+	e.call(e.member("other"), "PATCH", path, map[string]string{"label": "x"}, http.StatusNotFound, nil)
+	e.call(e.approver(), "PATCH", path, map[string]string{"label": "x"}, http.StatusForbidden, nil)
+	e.call(e.member("shop"), "PATCH", path, map[string]string{"label": strings.Repeat("x", 201)}, http.StatusUnprocessableEntity, nil)
+	var m struct {
+		Label string `json:"label"`
+	}
+	e.call(e.member("shop"), "PATCH", path, map[string]string{"label": "  web-01 (rack 4) "}, http.StatusOK, &m)
+	e.call(e.member("shop"), "GET", path, nil, http.StatusOK, &m)
+	if m.Label != "web-01 (rack 4)" {
+		t.Errorf("label = %q", m.Label)
+	}
+	var events []struct {
+		Action  string `json:"action"`
+		Subject string `json:"subject"`
+	}
+	e.list(e.auditor(), "/api/v1/audit?limit=1", &events)
+	if events[0].Action != "acme_account.labelled" || events[0].Subject != "grant:"+g.ID {
+		t.Errorf("label not audited: %+v", events)
+	}
+}
+
+func TestDeactivatingAMachineStopsItAndCanRevokeItsCertificates(t *testing.T) {
+	e := newEnv(t)
+	g := e.approvedGrant("shop", "shop.corp", "www.shop.corp")
+	keep, gone := e.enroll("shop", g.ID), e.enroll("shop", g.ID)
+	if _, err := obtain(t.Context(), keep, ecKey(), t, "www.shop.corp"); err != nil {
+		t.Fatal(err)
+	}
+	chain, err := obtain(t.Context(), gone, ecKey(), t, "www.shop.corp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial := e.verify(chain, e.rootPool()).SerialNumber.Text(16)
+	var certs []struct {
+		Serial    string `json:"serial"`
+		AccountID string `json:"accountId"`
+	}
+	e.list(e.member("shop"), "/api/v1/certificates?grant="+g.ID, &certs)
+	var goneID string
+	for _, c := range certs {
+		if c.Serial == serial {
+			goneID = c.AccountID
+		}
+	}
+	path := "/api/v1/machines/" + goneID + "/deactivate"
+	body := map[string]any{"revokeCertificates": true, "comment": "host decommissioned"}
+
+	e.call(e.member("other"), "POST", path, body, http.StatusNotFound, nil)
+	e.call(e.member("shop"), "POST", path, body, http.StatusOK, nil)
+	e.call(e.approver(), "POST", path, body, http.StatusConflict, nil)
+
+	var m machine
+	e.call(e.member("shop"), "GET", "/api/v1/machines/"+goneID, nil, http.StatusOK, &m)
+	if m.Status != "deactivated" {
+		t.Errorf("status = %q", m.Status)
+	}
+	if _, err := obtain(t.Context(), gone, ecKey(), t, "www.shop.corp"); err == nil {
+		t.Error("deactivated machine still obtains certificates")
+	}
+	if _, err := obtain(t.Context(), keep, ecKey(), t, "www.shop.corp"); err != nil {
+		t.Errorf("other machine of the grant stopped: %v", err)
+	}
+	var revoked []struct {
+		Serial    string `json:"serial"`
+		RevokedAt string `json:"revokedAt"`
+		Reason    string `json:"reason"`
+	}
+	e.list(e.member("shop"), "/api/v1/certificates?machine="+goneID, &revoked)
+	if len(revoked) != 1 || revoked[0].RevokedAt == "" || revoked[0].Reason != "cessationOfOperation" {
+		t.Errorf("machine certificates not revoked: %+v", revoked)
+	}
+	var events []struct {
+		Action  string         `json:"action"`
+		Details map[string]any `json:"details"`
+	}
+	e.list(e.auditor(), "/api/v1/audit", &events)
+	if !slices.ContainsFunc(events, func(ev struct {
+		Action  string         `json:"action"`
+		Details map[string]any `json:"details"`
+	}) bool {
+		return ev.Action == "acme_account.deactivated" && ev.Details["accountId"] == goneID && ev.Details["comment"] == "host decommissioned"
+	}) {
+		t.Errorf("deactivation not audited: %+v", events)
 	}
 }
