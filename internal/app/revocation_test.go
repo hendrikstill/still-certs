@@ -1,0 +1,120 @@
+package app_test
+
+import (
+	"crypto/x509"
+	"database/sql"
+	"net/http"
+	"testing"
+
+	_ "modernc.org/sqlite"
+)
+
+func (e *env) crlSerials() map[string]bool {
+	e.t.Helper()
+	crl, err := x509.ParseRevocationList(e.get("/crl"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for _, r := range crl.RevokedCertificateEntries {
+		out[r.SerialNumber.Text(16)] = true
+	}
+	return out
+}
+
+func (e *env) issue(team, grantID string) *x509.Certificate {
+	e.t.Helper()
+	c := e.enroll(team, grantID)
+	var g grant
+	e.call(e.member(team), "GET", "/api/v1/grants/"+grantID, nil, http.StatusOK, &g)
+	chain, err := obtain(e.t.Context(), c, ecKey(), e.t, g.Names...)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return e.verify(chain, e.rootPool())
+}
+
+func TestTeamRevokesOwnCertificateAndItAppearsOnTheCRL(t *testing.T) {
+	e := newEnv(t)
+	g := e.approvedGrant("shop", "shop.corp", "www.shop.corp")
+	leaf := e.issue("shop", g.ID)
+	serial := leaf.SerialNumber.Text(16)
+
+	var certs []struct {
+		Serial string `json:"serial"`
+	}
+	e.call(e.member("shop"), "GET", "/api/v1/grants/"+g.ID+"/certificates", nil, http.StatusOK, &certs)
+	if len(certs) != 1 || certs[0].Serial != serial {
+		t.Fatalf("certificates %+v, want serial %s", certs, serial)
+	}
+	if e.crlSerials()[serial] {
+		t.Fatal("serial on CRL before revocation")
+	}
+	e.call(e.member("other"), "POST", "/api/v1/certificates/"+serial+"/revoke", map[string]string{"reason": "keyCompromise"}, http.StatusForbidden, nil)
+	e.call(e.member("shop"), "POST", "/api/v1/certificates/"+serial+"/revoke", map[string]string{"reason": "keyCompromise"}, http.StatusOK, nil)
+	if !e.crlSerials()[serial] {
+		t.Error("revoked serial missing from CRL")
+	}
+}
+
+func TestRevokingAGrantDeactivatesAccountsAndOptionallyRevokesCertificates(t *testing.T) {
+	for _, revokeCerts := range []bool{false, true} {
+		e := newEnv(t)
+		g := e.approvedGrant("shop", "shop.corp", "www.shop.corp")
+		leaf := e.issue("shop", g.ID)
+		c := e.enroll("shop", g.ID)
+
+		e.call(e.member("shop"), "POST", "/api/v1/grants/"+g.ID+"/revoke", map[string]bool{"revokeCertificates": revokeCerts}, http.StatusForbidden, nil)
+		e.call(e.approver(), "POST", "/api/v1/grants/"+g.ID+"/revoke", map[string]bool{"revokeCertificates": revokeCerts}, http.StatusOK, nil)
+
+		if _, err := obtain(t.Context(), c, ecKey(), t, "www.shop.corp"); err == nil {
+			t.Errorf("revokeCertificates=%v: account still issues after Grant revocation", revokeCerts)
+		}
+		if got := e.crlSerials()[leaf.SerialNumber.Text(16)]; got != revokeCerts {
+			t.Errorf("revokeCertificates=%v: serial on CRL = %v", revokeCerts, got)
+		}
+	}
+}
+
+func TestAuditLogIsReadableByAuditorsAndDetectsTampering(t *testing.T) {
+	e := newEnv(t)
+	g := e.approvedGrant("shop", "shop.corp", "www.shop.corp")
+	e.issue("shop", g.ID)
+
+	var events []struct {
+		Action string `json:"action"`
+	}
+	e.call(e.auditor(), "GET", "/api/v1/audit", nil, http.StatusOK, &events)
+	seen := map[string]bool{}
+	for _, ev := range events {
+		seen[ev.Action] = true
+	}
+	for _, want := range []string{"grant.requested", "grant.approved", "certificate.issued"} {
+		if !seen[want] {
+			t.Errorf("audit log lacks %q: %v", want, seen)
+		}
+	}
+	e.call(e.member("shop"), "GET", "/api/v1/audit", nil, http.StatusForbidden, nil)
+
+	type verification struct {
+		Valid bool `json:"valid"`
+	}
+	var v verification
+	e.call(e.auditor(), "GET", "/api/v1/audit/verify", nil, http.StatusOK, &v)
+	if !v.Valid {
+		t.Fatal("untampered audit chain reported invalid")
+	}
+
+	db, err := sql.Open("sqlite", e.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE audit_events SET actor = 'user:mallory' WHERE seq = 2`); err != nil {
+		t.Fatal(err)
+	}
+	e.call(e.auditor(), "GET", "/api/v1/audit/verify", nil, http.StatusOK, &v)
+	if v.Valid {
+		t.Error("tampered audit chain reported valid")
+	}
+}

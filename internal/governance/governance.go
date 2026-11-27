@@ -1,0 +1,831 @@
+// Package governance owns Zones, Certificate Profiles, Grants, EAB Tokens, ACME Accounts and
+// Certificates, and enforces who may do what with them.
+package governance
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/x509"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/hendrikstill/still-certs/internal/audit"
+	"github.com/hendrikstill/still-certs/internal/ca"
+	"github.com/hendrikstill/still-certs/internal/clock"
+	"github.com/hendrikstill/still-certs/internal/identity"
+	"github.com/hendrikstill/still-certs/internal/policy"
+	"github.com/hendrikstill/still-certs/internal/seal"
+	"github.com/hendrikstill/still-certs/internal/store"
+)
+
+type Kind int
+
+const (
+	KindInvalid Kind = iota + 1
+	KindNotFound
+	KindForbidden
+	KindConflict
+	KindUnauthorized       // an ACME Account may not perform the operation
+	KindRejectedIdentifier // a name is not covered by the Grant or its Zones
+	KindBadCSR
+)
+
+type Error struct {
+	Kind Kind
+	Msg  string
+}
+
+func (e *Error) Error() string { return e.Msg }
+
+func errf(k Kind, format string, args ...any) error {
+	return &Error{Kind: k, Msg: fmt.Sprintf(format, args...)}
+}
+
+// KindOf returns the Kind of a governance error, or 0 for unexpected errors.
+func KindOf(err error) Kind {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Kind
+	}
+	return 0
+}
+
+const (
+	GrantPending  = "pending"
+	GrantApproved = "approved"
+	GrantRejected = "rejected"
+	GrantRevoked  = "revoked"
+	GrantExpired  = "expired"
+
+	AccountValid       = "valid"
+	AccountDeactivated = "deactivated"
+
+	DefaultEABTokenTTL = 24 * time.Hour
+
+	sealEAB = "eab-hmac"
+)
+
+type Service struct {
+	db     *sql.DB
+	audit  *audit.Log
+	clock  clock.Clock
+	sealer *seal.Sealer
+	ca     *ca.CA
+	crlURL string
+	eabTTL time.Duration
+}
+
+func New(db *sql.DB, log *audit.Log, c clock.Clock, s *seal.Sealer, authority *ca.CA, crlURL string) *Service {
+	return &Service{db: db, audit: log, clock: c, sealer: s, ca: authority, crlURL: crlURL, eabTTL: DefaultEABTokenTTL}
+}
+
+func (s *Service) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+func userActor(p identity.Principal) string { return "user:" + p.Subject }
+func accountActor(id string) string         { return "acme-account:" + id }
+
+func newID(prefix string) string {
+	b := make([]byte, 12)
+	rand.Read(b)
+	return prefix + hex.EncodeToString(b)
+}
+
+func unix(t time.Time) int64 { return t.UnixNano() }
+
+func fromUnix(n sql.NullInt64) *time.Time {
+	if !n.Valid {
+		return nil
+	}
+	t := time.Unix(0, n.Int64).UTC()
+	return &t
+}
+
+func canRead(p identity.Principal, team string) bool {
+	return p.MemberOf(team) || p.Approver || p.Auditor || p.Admin
+}
+
+// ---- Certificate Profiles ----
+
+func (s *Service) CreateProfile(ctx context.Context, p identity.Principal, prof policy.Profile) (policy.Profile, error) {
+	if !p.Approver {
+		return prof, errf(KindForbidden, "only IT-Security may define Certificate Profiles")
+	}
+	if err := prof.Normalize(); err != nil {
+		return prof, errf(KindInvalid, "%v", err)
+	}
+	spec, _ := json.Marshal(prof)
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := loadProfile(ctx, tx, prof.Name); err == nil {
+			return errf(KindConflict, "profile %q already exists", prof.Name)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO profiles (name, spec) VALUES (?, ?)`, prof.Name, string(spec)); err != nil {
+			return err
+		}
+		return s.audit.Append(ctx, tx, userActor(p), "profile.created", "profile:"+prof.Name, prof)
+	})
+	return prof, err
+}
+
+func loadProfile(ctx context.Context, db store.DBTX, name string) (policy.Profile, error) {
+	var spec string
+	var prof policy.Profile
+	err := db.QueryRowContext(ctx, `SELECT spec FROM profiles WHERE name = ?`, name).Scan(&spec)
+	if err == sql.ErrNoRows {
+		return prof, errf(KindNotFound, "profile %q not found", name)
+	}
+	if err != nil {
+		return prof, err
+	}
+	return prof, json.Unmarshal([]byte(spec), &prof)
+}
+
+// ---- Zones ----
+
+type Zone struct {
+	Name string `json:"name"`
+	Team string `json:"team"`
+}
+
+func (s *Service) AssignZone(ctx context.Context, p identity.Principal, name, team string) (Zone, error) {
+	if !p.Approver {
+		return Zone{}, errf(KindForbidden, "only IT-Security may assign Zones")
+	}
+	n, err := policy.NormalizeName(name)
+	if err != nil || policy.IsWildcard(n) {
+		return Zone{}, errf(KindInvalid, "invalid zone name %q", name)
+	}
+	team = strings.TrimSpace(team)
+	if team == "" {
+		return Zone{}, errf(KindInvalid, "team is required")
+	}
+	z := Zone{Name: n, Team: team}
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		var owner string
+		switch err := tx.QueryRowContext(ctx, `SELECT team FROM zones WHERE name = ?`, n).Scan(&owner); {
+		case err == nil:
+			return errf(KindConflict, "zone %q already belongs to team %q", n, owner)
+		case err != sql.ErrNoRows:
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO zones (name, team) VALUES (?, ?)`, n, team); err != nil {
+			return err
+		}
+		return s.audit.Append(ctx, tx, userActor(p), "zone.assigned", "zone:"+n, z)
+	})
+	return z, err
+}
+
+func (s *Service) ListZones(ctx context.Context, p identity.Principal) ([]Zone, error) {
+	zones, err := loadZones(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+	out := []Zone{}
+	for name, team := range zones {
+		if canRead(p, team) {
+			out = append(out, Zone{Name: name, Team: team})
+		}
+	}
+	slices.SortFunc(out, func(a, b Zone) int { return strings.Compare(a.Name, b.Name) })
+	return out, nil
+}
+
+func loadZones(ctx context.Context, db store.DBTX) (map[string]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT name, team FROM zones`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	zones := map[string]string{}
+	for rows.Next() {
+		var n, t string
+		if err := rows.Scan(&n, &t); err != nil {
+			return nil, err
+		}
+		zones[n] = t
+	}
+	return zones, rows.Err()
+}
+
+// ---- Grants ----
+
+type Grant struct {
+	ID          string     `json:"id"`
+	Team        string     `json:"team"`
+	Names       []string   `json:"names"`
+	Profile     string     `json:"profile"`
+	Status      string     `json:"status"`
+	RequestedBy string     `json:"requestedBy"`
+	DecidedBy   string     `json:"decidedBy,omitempty"`
+	Comment     string     `json:"comment,omitempty"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	ApprovedAt  *time.Time `json:"approvedAt,omitempty"`
+	ExpiresAt   *time.Time `json:"expiresAt,omitempty"`
+}
+
+func (g Grant) active() bool { return g.Status == GrantApproved }
+
+type GrantRequest struct {
+	Team    string   `json:"team"`
+	Names   []string `json:"names"`
+	Profile string   `json:"profile"`
+}
+
+func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req GrantRequest) (Grant, error) {
+	if !p.MemberOf(req.Team) {
+		return Grant{}, errf(KindForbidden, "you are not a member of team %q", req.Team)
+	}
+	if len(req.Names) == 0 {
+		return Grant{}, errf(KindInvalid, "at least one name is required")
+	}
+	var names []string
+	for _, raw := range req.Names {
+		n, err := policy.NormalizeName(raw)
+		if err != nil {
+			return Grant{}, errf(KindInvalid, "%v", err)
+		}
+		if !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	now := s.clock.Now()
+	g := Grant{ID: newID("grt_"), Team: req.Team, Names: names, Profile: req.Profile, Status: GrantPending, RequestedBy: p.Subject, CreatedAt: now.UTC()}
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		prof, err := loadProfile(ctx, tx, req.Profile)
+		if KindOf(err) == KindNotFound {
+			return errf(KindInvalid, "%v", err)
+		} else if err != nil {
+			return err
+		}
+		zones, err := loadZones(ctx, tx)
+		if err != nil {
+			return err
+		}
+		for _, n := range names {
+			if policy.IsWildcard(n) && !prof.AllowWildcards {
+				return errf(KindInvalid, "profile %q does not allow wildcard names (%s)", prof.Name, n)
+			}
+			if owner, ok := policy.ZoneOwner(zones, n); !ok || owner != req.Team {
+				return errf(KindInvalid, "name %s is outside the Zones of team %q", n, req.Team)
+			}
+		}
+		namesJSON, _ := json.Marshal(names)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO grants (id, team, names, profile, status, requested_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			g.ID, g.Team, string(namesJSON), g.Profile, g.Status, g.RequestedBy, unix(now)); err != nil {
+			return err
+		}
+		return s.audit.Append(ctx, tx, userActor(p), "grant.requested", "grant:"+g.ID, req)
+	})
+	return g, err
+}
+
+func (s *Service) loadGrant(ctx context.Context, db store.DBTX, id string) (Grant, error) {
+	var g Grant
+	var names string
+	var created int64
+	var approved, expires sql.NullInt64
+	err := db.QueryRowContext(ctx, `SELECT id, team, names, profile, status, requested_by, decided_by, comment, created_at, approved_at, expires_at FROM grants WHERE id = ?`, id).
+		Scan(&g.ID, &g.Team, &names, &g.Profile, &g.Status, &g.RequestedBy, &g.DecidedBy, &g.Comment, &created, &approved, &expires)
+	if err == sql.ErrNoRows {
+		return g, errf(KindNotFound, "grant %q not found", id)
+	}
+	if err != nil {
+		return g, err
+	}
+	json.Unmarshal([]byte(names), &g.Names)
+	g.CreatedAt = time.Unix(0, created).UTC()
+	g.ApprovedAt, g.ExpiresAt = fromUnix(approved), fromUnix(expires)
+	if g.Status == GrantApproved && g.ExpiresAt != nil && !s.clock.Now().Before(*g.ExpiresAt) {
+		g.Status = GrantExpired
+	}
+	return g, nil
+}
+
+func (s *Service) GetGrant(ctx context.Context, p identity.Principal, id string) (Grant, error) {
+	g, err := s.loadGrant(ctx, s.db, id)
+	if err != nil {
+		return g, err
+	}
+	if !canRead(p, g.Team) {
+		return Grant{}, errf(KindNotFound, "grant %q not found", id)
+	}
+	return g, nil
+}
+
+type Decision struct {
+	Comment string `json:"comment"`
+}
+
+func (s *Service) ApproveGrant(ctx context.Context, p identity.Principal, id string, d Decision) (Grant, error) {
+	return s.decide(ctx, p, id, d, true)
+}
+
+func (s *Service) RejectGrant(ctx context.Context, p identity.Principal, id string, d Decision) (Grant, error) {
+	return s.decide(ctx, p, id, d, false)
+}
+
+func (s *Service) decide(ctx context.Context, p identity.Principal, id string, d Decision, approve bool) (Grant, error) {
+	if !p.Approver {
+		return Grant{}, errf(KindForbidden, "only IT-Security may decide on Grants")
+	}
+	var g Grant
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if g, err = s.loadGrant(ctx, tx, id); err != nil {
+			return err
+		}
+		if g.Status != GrantPending {
+			return errf(KindConflict, "grant is %s, not pending", g.Status)
+		}
+		if g.RequestedBy == p.Subject {
+			return errf(KindForbidden, "you cannot decide on a Grant you requested")
+		}
+		now := s.clock.Now().UTC()
+		g.DecidedBy, g.Comment = p.Subject, d.Comment
+		action := "grant.rejected"
+		if approve {
+			prof, err := loadProfile(ctx, tx, g.Profile)
+			if err != nil {
+				return err
+			}
+			exp := now.Add(time.Duration(prof.GrantLifetime))
+			g.Status, g.ApprovedAt, g.ExpiresAt, action = GrantApproved, &now, &exp, "grant.approved"
+			_, err = tx.ExecContext(ctx, `UPDATE grants SET status = ?, decided_by = ?, comment = ?, approved_at = ?, expires_at = ? WHERE id = ?`,
+				g.Status, g.DecidedBy, g.Comment, unix(now), unix(exp), g.ID)
+			if err != nil {
+				return err
+			}
+		} else {
+			g.Status = GrantRejected
+			if _, err := tx.ExecContext(ctx, `UPDATE grants SET status = ?, decided_by = ?, comment = ? WHERE id = ?`, g.Status, g.DecidedBy, g.Comment, g.ID); err != nil {
+				return err
+			}
+		}
+		return s.audit.Append(ctx, tx, userActor(p), action, "grant:"+g.ID, d)
+	})
+	return g, err
+}
+
+type GrantRevocation struct {
+	RevokeCertificates bool   `json:"revokeCertificates"`
+	Comment            string `json:"comment"`
+}
+
+// RevokeGrant always deactivates the Grant's ACME Accounts; revoking its Certificates is optional.
+func (s *Service) RevokeGrant(ctx context.Context, p identity.Principal, id string, r GrantRevocation) (Grant, error) {
+	if !p.Approver {
+		return Grant{}, errf(KindForbidden, "only IT-Security may revoke Grants")
+	}
+	var g Grant
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if g, err = s.loadGrant(ctx, tx, id); err != nil {
+			return err
+		}
+		if g.Status != GrantApproved && g.Status != GrantExpired {
+			return errf(KindConflict, "grant is %s and cannot be revoked", g.Status)
+		}
+		g.Status = GrantRevoked
+		if _, err := tx.ExecContext(ctx, `UPDATE grants SET status = ? WHERE id = ?`, g.Status, g.ID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE acme_accounts SET status = ? WHERE grant_id = ?`, AccountDeactivated, g.ID); err != nil {
+			return err
+		}
+		if r.RevokeCertificates {
+			if _, err := tx.ExecContext(ctx, `UPDATE certificates SET revoked_at = ?, reason = ? WHERE grant_id = ? AND revoked_at IS NULL`,
+				unix(s.clock.Now()), reasonCessationOfOperation, g.ID); err != nil {
+				return err
+			}
+		}
+		return s.audit.Append(ctx, tx, userActor(p), "grant.revoked", "grant:"+g.ID, r)
+	})
+	return g, err
+}
+
+// ---- EAB Tokens and ACME Accounts ----
+
+type EABToken struct {
+	KeyID     string    `json:"keyId"`
+	HMACKey   string    `json:"hmacKey"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+func (s *Service) CreateEABToken(ctx context.Context, p identity.Principal, grantID string) (EABToken, error) {
+	var tok EABToken
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		g, err := s.loadGrant(ctx, tx, grantID)
+		if err != nil {
+			return err
+		}
+		if !p.MemberOf(g.Team) {
+			return errf(KindForbidden, "you are not a member of team %q", g.Team)
+		}
+		if !g.active() {
+			return errf(KindConflict, "grant is %s, not approved", g.Status)
+		}
+		key := make([]byte, 32)
+		rand.Read(key)
+		tok = EABToken{KeyID: newID("eab_"), HMACKey: base64.RawURLEncoding.EncodeToString(key), ExpiresAt: s.clock.Now().Add(s.eabTTL).UTC()}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO eab_tokens (key_id, grant_id, hmac_sealed, expires_at) VALUES (?, ?, ?, ?)`,
+			tok.KeyID, g.ID, s.sealer.Seal(key, sealEAB), unix(tok.ExpiresAt)); err != nil {
+			return err
+		}
+		return s.audit.Append(ctx, tx, userActor(p), "eab_token.created", "grant:"+g.ID, map[string]any{"keyId": tok.KeyID, "expiresAt": tok.ExpiresAt})
+	})
+	return tok, err
+}
+
+type Account struct {
+	ID      string `json:"id"`
+	GrantID string `json:"grantId"`
+	Status  string `json:"status"`
+	JWK     string `json:"-"`
+}
+
+// RedeemEABToken creates an ACME Account bound to the token's Grant. verify must check the
+// EAB signature with the token's HMAC key. The token can be redeemed exactly once.
+func (s *Service) RedeemEABToken(ctx context.Context, keyID, thumbprint, jwk string, verify func(hmacKey []byte) error) (Account, error) {
+	var acct Account
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var grantID string
+		var sealed []byte
+		var expires int64
+		var used sql.NullInt64
+		err := tx.QueryRowContext(ctx, `SELECT grant_id, hmac_sealed, expires_at, used_at FROM eab_tokens WHERE key_id = ?`, keyID).Scan(&grantID, &sealed, &expires, &used)
+		if err == sql.ErrNoRows {
+			return errf(KindUnauthorized, "unknown EAB key id")
+		}
+		if err != nil {
+			return err
+		}
+		now := s.clock.Now()
+		if used.Valid {
+			return errf(KindUnauthorized, "EAB token has already been used")
+		}
+		if !now.Before(time.Unix(0, expires)) {
+			return errf(KindUnauthorized, "EAB token has expired")
+		}
+		key, err := s.sealer.Open(sealed, sealEAB)
+		if err != nil {
+			return err
+		}
+		if err := verify(key); err != nil {
+			return errf(KindUnauthorized, "invalid external account binding: %v", err)
+		}
+		g, err := s.loadGrant(ctx, tx, grantID)
+		if err != nil {
+			return err
+		}
+		if !g.active() {
+			return errf(KindUnauthorized, "grant is %s", g.Status)
+		}
+		acct = Account{ID: newID("acc_"), GrantID: g.ID, Status: AccountValid, JWK: jwk}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO acme_accounts (id, thumbprint, jwk, grant_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+			acct.ID, thumbprint, jwk, acct.GrantID, acct.Status, unix(now)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE eab_tokens SET used_at = ? WHERE key_id = ?`, unix(now), keyID); err != nil {
+			return err
+		}
+		return s.audit.Append(ctx, tx, accountActor(acct.ID), "acme_account.registered", "grant:"+g.ID, map[string]string{"eabKeyId": keyID, "thumbprint": thumbprint})
+	})
+	return acct, err
+}
+
+func (s *Service) accountWhere(ctx context.Context, db store.DBTX, col, val string) (Account, error) {
+	var a Account
+	err := db.QueryRowContext(ctx, `SELECT id, grant_id, status, jwk FROM acme_accounts WHERE `+col+` = ?`, val).Scan(&a.ID, &a.GrantID, &a.Status, &a.JWK)
+	if err == sql.ErrNoRows {
+		return a, errf(KindNotFound, "account not found")
+	}
+	return a, err
+}
+
+func (s *Service) AccountByThumbprint(ctx context.Context, thumbprint string) (Account, error) {
+	return s.accountWhere(ctx, s.db, "thumbprint", thumbprint)
+}
+
+func (s *Service) AccountByID(ctx context.Context, id string) (Account, error) {
+	return s.accountWhere(ctx, s.db, "id", id)
+}
+
+func (s *Service) DeactivateAccount(ctx context.Context, id string) (Account, error) {
+	var a Account
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if a, err = s.accountWhere(ctx, tx, "id", id); err != nil {
+			return err
+		}
+		a.Status = AccountDeactivated
+		if _, err := tx.ExecContext(ctx, `UPDATE acme_accounts SET status = ? WHERE id = ?`, a.Status, a.ID); err != nil {
+			return err
+		}
+		return s.audit.Append(ctx, tx, accountActor(a.ID), "acme_account.deactivated", "grant:"+a.GrantID, nil)
+	})
+	return a, err
+}
+
+// ChangeAccountKey rolls the account over to a new key (ACME keyChange).
+func (s *Service) ChangeAccountKey(ctx context.Context, id, thumbprint, jwk string) (Account, error) {
+	var a Account
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if a, err = s.accountWhere(ctx, tx, "id", id); err != nil {
+			return err
+		}
+		if _, err := s.accountWhere(ctx, tx, "thumbprint", thumbprint); err == nil {
+			return errf(KindInvalid, "new key is already in use by an account")
+		}
+		a.JWK = jwk
+		if _, err := tx.ExecContext(ctx, `UPDATE acme_accounts SET thumbprint = ?, jwk = ? WHERE id = ?`, thumbprint, jwk, a.ID); err != nil {
+			return err
+		}
+		return s.audit.Append(ctx, tx, accountActor(a.ID), "acme_account.key_changed", "grant:"+a.GrantID, map[string]string{"thumbprint": thumbprint})
+	})
+	return a, err
+}
+
+// ---- Issuance ----
+
+// authorize checks that the account may obtain a Certificate for names under its Grant.
+func (s *Service) authorize(ctx context.Context, db store.DBTX, accountID string, names []string) (Grant, policy.Profile, []string, error) {
+	acct, err := s.accountWhere(ctx, db, "id", accountID)
+	if err != nil {
+		return Grant{}, policy.Profile{}, nil, err
+	}
+	if acct.Status != AccountValid {
+		return Grant{}, policy.Profile{}, nil, errf(KindUnauthorized, "account is %s", acct.Status)
+	}
+	g, err := s.loadGrant(ctx, db, acct.GrantID)
+	if err != nil {
+		return g, policy.Profile{}, nil, err
+	}
+	if !g.active() {
+		return g, policy.Profile{}, nil, errf(KindUnauthorized, "grant %s is %s", g.ID, g.Status)
+	}
+	zones, err := loadZones(ctx, db)
+	if err != nil {
+		return g, policy.Profile{}, nil, err
+	}
+	if len(names) == 0 {
+		return g, policy.Profile{}, nil, errf(KindRejectedIdentifier, "no identifiers requested")
+	}
+	var out []string
+	for _, raw := range names {
+		n, err := policy.NormalizeName(raw)
+		if err != nil {
+			return g, policy.Profile{}, nil, errf(KindRejectedIdentifier, "%v", err)
+		}
+		if !policy.Covers(g.Names, n) {
+			return g, policy.Profile{}, nil, errf(KindRejectedIdentifier, "%s is not covered by grant %s", n, g.ID)
+		}
+		if owner, ok := policy.ZoneOwner(zones, n); !ok || owner != g.Team {
+			return g, policy.Profile{}, nil, errf(KindRejectedIdentifier, "%s is outside the Zones of team %q", n, g.Team)
+		}
+		if !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
+	prof, err := loadProfile(ctx, db, g.Profile)
+	return g, prof, out, err
+}
+
+// AuthorizeOrder validates an order's identifiers and returns them normalized.
+func (s *Service) AuthorizeOrder(ctx context.Context, accountID string, names []string) ([]string, error) {
+	_, _, out, err := s.authorize(ctx, s.db, accountID, names)
+	return out, err
+}
+
+func (s *Service) Issue(ctx context.Context, accountID string, names []string, csrDER []byte) (*x509.Certificate, error) {
+	var cert *x509.Certificate
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		g, prof, names, err := s.authorize(ctx, tx, accountID, names)
+		if err != nil {
+			return err
+		}
+		csr, err := x509.ParseCertificateRequest(csrDER)
+		if err != nil {
+			return errf(KindBadCSR, "cannot parse CSR: %v", err)
+		}
+		if v := policy.EvaluateCSR(prof, csr, names); len(v) > 0 {
+			return errf(KindBadCSR, "%s", strings.Join(v, "; "))
+		}
+		cert, err = s.ca.Issue(ca.IssueRequest{PublicKey: csr.PublicKey, Names: names, NotBefore: s.clock.Now().UTC().Truncate(time.Second), Lifetime: time.Duration(prof.CertificateLifetime), CRLURL: s.crlURL})
+		if err != nil {
+			return err
+		}
+		namesJSON, _ := json.Marshal(names)
+		serial := SerialString(cert.SerialNumber)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO certificates (serial, grant_id, account_id, names, not_before, not_after, der) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			serial, g.ID, accountID, string(namesJSON), unix(cert.NotBefore), unix(cert.NotAfter), cert.Raw); err != nil {
+			return err
+		}
+		return s.audit.Append(ctx, tx, accountActor(accountID), "certificate.issued", "certificate:"+serial,
+			map[string]any{"grantId": g.ID, "names": names, "notAfter": cert.NotAfter, "profile": prof.Name})
+	})
+	return cert, err
+}
+
+func SerialString(n *big.Int) string { return fmt.Sprintf("%x", n) }
+
+// ---- Certificates and revocation ----
+
+const (
+	reasonUnspecified          = 0
+	reasonCessationOfOperation = 5
+)
+
+type Certificate struct {
+	Serial    string     `json:"serial"`
+	GrantID   string     `json:"grantId"`
+	AccountID string     `json:"accountId"`
+	Names     []string   `json:"names"`
+	NotBefore time.Time  `json:"notBefore"`
+	NotAfter  time.Time  `json:"notAfter"`
+	RevokedAt *time.Time `json:"revokedAt,omitempty"`
+	Reason    int        `json:"reason,omitempty"`
+	der       []byte
+}
+
+const certColumns = `serial, grant_id, account_id, names, not_before, not_after, der, revoked_at, reason`
+
+func scanCert(row interface{ Scan(...any) error }) (Certificate, error) {
+	var c Certificate
+	var names string
+	var nb, na int64
+	var revoked sql.NullInt64
+	if err := row.Scan(&c.Serial, &c.GrantID, &c.AccountID, &names, &nb, &na, &c.der, &revoked, &c.Reason); err != nil {
+		return c, err
+	}
+	json.Unmarshal([]byte(names), &c.Names)
+	c.NotBefore, c.NotAfter, c.RevokedAt = time.Unix(0, nb).UTC(), time.Unix(0, na).UTC(), fromUnix(revoked)
+	return c, nil
+}
+
+func (s *Service) loadCert(ctx context.Context, db store.DBTX, serial string) (Certificate, error) {
+	c, err := scanCert(db.QueryRowContext(ctx, `SELECT `+certColumns+` FROM certificates WHERE serial = ?`, strings.ToLower(serial)))
+	if err == sql.ErrNoRows {
+		return c, errf(KindNotFound, "certificate %q not found", serial)
+	}
+	return c, err
+}
+
+func (s *Service) ListCertificates(ctx context.Context, p identity.Principal, grantID string) ([]Certificate, error) {
+	if _, err := s.GetGrant(ctx, p, grantID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+certColumns+` FROM certificates WHERE grant_id = ? ORDER BY not_before`, grantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Certificate{}
+	for rows.Next() {
+		c, err := scanCert(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// CertificateChain returns the leaf and Issuing CA DER for a Certificate issued to the account.
+func (s *Service) CertificateChain(ctx context.Context, accountID, serial string) ([][]byte, error) {
+	c, err := s.loadCert(ctx, s.db, serial)
+	if err != nil {
+		return nil, err
+	}
+	if c.AccountID != accountID {
+		return nil, errf(KindUnauthorized, "certificate belongs to another account")
+	}
+	return [][]byte{c.der, s.ca.Issuing.Raw}, nil
+}
+
+// CertificateRevocation carries an RFC 5280 reason name such as "keyCompromise"; empty means unspecified.
+type CertificateRevocation struct {
+	Reason string `json:"reason"`
+}
+
+// revocationReasons maps RFC 5280 CRLReason names to codes (7 is unused, 8 removeFromCRL is not a user choice).
+var revocationReasons = map[string]int{
+	"": 0, "unspecified": 0, "keyCompromise": 1, "cACompromise": 2, "affiliationChanged": 3,
+	"superseded": 4, "cessationOfOperation": 5, "certificateHold": 6, "privilegeWithdrawn": 9, "aACompromise": 10,
+}
+
+func validReasonCode(code int) bool {
+	for _, c := range revocationReasons {
+		if c == code {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) RevokeCertificateAsUser(ctx context.Context, p identity.Principal, serial string, r CertificateRevocation) (Certificate, error) {
+	code, ok := revocationReasons[r.Reason]
+	if !ok {
+		return Certificate{}, errf(KindInvalid, "unknown revocation reason %q", r.Reason)
+	}
+	return s.revokeCert(ctx, serial, code, userActor(p), func(_ store.DBTX, c Certificate, g Grant) error {
+		if !p.Approver && !p.MemberOf(g.Team) {
+			return errf(KindForbidden, "you may not revoke certificates of team %q", g.Team)
+		}
+		return nil
+	})
+}
+
+func (s *Service) RevokeCertificateAsAccount(ctx context.Context, accountID string, certDER []byte, reason int) error {
+	if !validReasonCode(reason) {
+		return errf(KindInvalid, "unsupported revocation reason %d", reason)
+	}
+	cert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return errf(KindInvalid, "cannot parse certificate")
+	}
+	_, err = s.revokeCert(ctx, SerialString(cert.SerialNumber), reason, accountActor(accountID), func(tx store.DBTX, c Certificate, g Grant) error {
+		acct, err := s.accountWhere(ctx, tx, "id", accountID)
+		if err != nil {
+			return err
+		}
+		if acct.Status != AccountValid || acct.GrantID != c.GrantID {
+			return errf(KindUnauthorized, "account may not revoke this certificate")
+		}
+		return nil
+	})
+	return err
+}
+
+func (s *Service) revokeCert(ctx context.Context, serial string, reason int, actor string, allowed func(store.DBTX, Certificate, Grant) error) (Certificate, error) {
+	var c Certificate
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if c, err = s.loadCert(ctx, tx, serial); err != nil {
+			return err
+		}
+		g, err := s.loadGrant(ctx, tx, c.GrantID)
+		if err != nil {
+			return err
+		}
+		if err := allowed(tx, c, g); err != nil {
+			return err
+		}
+		if c.RevokedAt != nil {
+			return errf(KindConflict, "certificate is already revoked")
+		}
+		if reason < 0 || reason > 10 || reason == 7 {
+			return errf(KindInvalid, "invalid revocation reason %d", reason)
+		}
+		now := s.clock.Now().UTC()
+		c.RevokedAt, c.Reason = &now, reason
+		if _, err := tx.ExecContext(ctx, `UPDATE certificates SET revoked_at = ?, reason = ? WHERE serial = ?`, unix(now), reason, c.Serial); err != nil {
+			return err
+		}
+		return s.audit.Append(ctx, tx, actor, "certificate.revoked", "certificate:"+c.Serial, map[string]int{"reason": reason})
+	})
+	return c, err
+}
+
+// CRL returns a freshly signed DER CRL listing every revoked, unexpired Certificate.
+func (s *Service) CRL(ctx context.Context) ([]byte, error) {
+	now := s.clock.Now()
+	rows, err := s.db.QueryContext(ctx, `SELECT serial, revoked_at, reason FROM certificates WHERE revoked_at IS NOT NULL AND not_after > ?`, unix(now))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var revoked []ca.Revoked
+	for rows.Next() {
+		var serial string
+		var at int64
+		var reason int
+		if err := rows.Scan(&serial, &at, &reason); err != nil {
+			return nil, err
+		}
+		n, _ := new(big.Int).SetString(serial, 16)
+		revoked = append(revoked, ca.Revoked{Serial: n, RevokedAt: time.Unix(0, at).UTC(), Reason: reason})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return s.ca.CRL(revoked, now)
+}

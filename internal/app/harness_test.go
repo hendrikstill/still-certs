@@ -1,0 +1,389 @@
+package app_test
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
+	"golang.org/x/crypto/acme"
+
+	"github.com/hendrikstill/still-certs/internal/app"
+)
+
+const (
+	clientID      = "still-certs"
+	approverGroup = "it-security"
+	auditorGroup  = "auditors"
+	teamPrefix    = "still-certs-team-"
+)
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// fakeOIDC is a minimal OIDC issuer that mints ID tokens for chosen users and groups.
+type fakeOIDC struct {
+	srv   *httptest.Server
+	key   *rsa.PrivateKey
+	clock *fakeClock
+}
+
+func newFakeOIDC(t *testing.T, clock *fakeClock) *fakeOIDC {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeOIDC{key: key, clock: clock}
+	mux := http.NewServeMux()
+	f.srv = httptest.NewServer(mux)
+	t.Cleanup(f.srv.Close)
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                                f.srv.URL,
+			"jwks_uri":                              f.srv.URL + "/jwks",
+			"authorization_endpoint":                f.srv.URL + "/auth",
+			"token_endpoint":                        f.srv.URL + "/token",
+			"id_token_signing_alg_values_supported": []string{"RS256"},
+		})
+	})
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "k1", Algorithm: "RS256", Use: "sig"}}})
+	})
+	return f
+}
+
+func (f *fakeOIDC) token(t *testing.T, subject string, groups ...string) string {
+	t.Helper()
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: f.key}, (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", "k1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := f.clock.Now()
+	claims := map[string]any{
+		"iss":    f.srv.URL,
+		"aud":    clientID,
+		"sub":    subject,
+		"iat":    now.Unix(),
+		"exp":    now.Add(time.Hour).Unix(),
+		"groups": groups,
+	}
+	tok, err := jwt.Signed(signer).Claims(claims).Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
+type env struct {
+	t      *testing.T
+	url    string
+	clock  *fakeClock
+	oidc   *fakeOIDC
+	dbPath string
+	cfg    app.Config
+	stop   func()
+}
+
+type envOption func(*app.Config)
+
+func newEnv(t *testing.T, opts ...envOption) *env {
+	t.Helper()
+	clock := &fakeClock{now: time.Date(2027, 1, 4, 9, 0, 0, 0, time.UTC)}
+	oidc := newFakeOIDC(t, clock)
+	dir := t.TempDir()
+	kek := make([]byte, 32)
+	rand.Read(kek)
+	cfg := app.Config{
+		DatabasePath:     filepath.Join(dir, "still-certs.db"),
+		KeyEncryptionKey: kek,
+		OIDC: app.OIDCConfig{
+			Issuer:          oidc.srv.URL,
+			ClientID:        clientID,
+			GroupsClaim:     "groups",
+			TeamGroupPrefix: teamPrefix,
+			ApproverGroups:  []string{approverGroup},
+			AuditorGroups:   []string{auditorGroup},
+		},
+		CA: app.CAConfig{
+			Mode:       "generate",
+			CommonName: "Test Corp",
+			RootKeyOut: filepath.Join(dir, "root-key.pem"),
+		},
+	}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	e := &env{t: t, clock: clock, oidc: oidc, dbPath: cfg.DatabasePath, cfg: cfg}
+	e.start()
+	t.Cleanup(func() { e.stop() })
+	return e
+}
+
+// start runs the binary's handler on a fresh port, as after a process restart.
+func (e *env) start() {
+	e.t.Helper()
+	srv := httptest.NewUnstartedServer(nil)
+	e.url = "http://" + srv.Listener.Addr().String()
+	e.cfg.ExternalURL = e.url
+	a, err := app.New(e.t.Context(), e.cfg, app.WithClock(e.clock))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	srv.Config.Handler = a.Handler()
+	srv.Start()
+	e.stop = func() { srv.Close(); a.Close() }
+}
+
+func (e *env) restart() {
+	e.t.Helper()
+	e.stop()
+	e.start()
+}
+
+func (e *env) approver() string { return e.oidc.token(e.t, "ivy", approverGroup) }
+func (e *env) auditor() string  { return e.oidc.token(e.t, "aldo", auditorGroup) }
+func (e *env) member(team string) string {
+	return e.oidc.token(e.t, "alice-"+team, teamPrefix+team)
+}
+
+// call performs a REST request, asserts the status and decodes the JSON response into out (if non-nil).
+func (e *env) call(token, method, path string, body any, wantStatus int, out any) {
+	e.t.Helper()
+	var r io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		r = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, e.url+path, r)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(res.Body)
+	if res.StatusCode != wantStatus {
+		e.t.Fatalf("%s %s: status %d, want %d: %s", method, path, res.StatusCode, wantStatus, raw)
+	}
+	if out != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
+			e.t.Fatalf("%s %s: decode %s: %v", method, path, raw, err)
+		}
+	}
+}
+
+func (e *env) get(path string) []byte {
+	e.t.Helper()
+	res, err := http.Get(e.url + path)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		e.t.Fatalf("GET %s: status %d", path, res.StatusCode)
+	}
+	b, _ := io.ReadAll(res.Body)
+	return b
+}
+
+type profileReq struct {
+	Name                string    `json:"name"`
+	KeyAlgorithms       []keyRule `json:"keyAlgorithms"`
+	CertificateLifetime string    `json:"certificateLifetime,omitempty"`
+	GrantLifetime       string    `json:"grantLifetime,omitempty"`
+	AllowWildcards      bool      `json:"allowWildcards"`
+}
+
+type keyRule struct {
+	Algorithm string `json:"algorithm"`
+	MinBits   int    `json:"minBits"`
+}
+
+type grant struct {
+	ID        string    `json:"id"`
+	Team      string    `json:"team"`
+	Names     []string  `json:"names"`
+	Profile   string    `json:"profile"`
+	Status    string    `json:"status"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+type eabToken struct {
+	KeyID     string    `json:"keyId"`
+	HMACKey   string    `json:"hmacKey"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// webProfile is IT-Security's standard profile: ECDSA P-256+ or RSA 3072+, default lifetimes, no wildcards.
+func (e *env) webProfile() {
+	e.call(e.approver(), "POST", "/api/v1/profiles", profileReq{
+		Name:          "web",
+		KeyAlgorithms: []keyRule{{"ECDSA", 256}, {"RSA", 3072}},
+	}, http.StatusCreated, nil)
+}
+
+func (e *env) zone(name, team string) {
+	e.call(e.approver(), "POST", "/api/v1/zones", map[string]string{"name": name, "team": team}, http.StatusCreated, nil)
+}
+
+func (e *env) requestGrant(team, profile string, names ...string) grant {
+	var g grant
+	e.call(e.member(team), "POST", "/api/v1/grants", map[string]any{"team": team, "names": names, "profile": profile}, http.StatusCreated, &g)
+	return g
+}
+
+func (e *env) approve(id string) grant {
+	var g grant
+	e.call(e.approver(), "POST", "/api/v1/grants/"+id+"/approve", map[string]string{"comment": "ok"}, http.StatusOK, &g)
+	return g
+}
+
+// approvedGrant sets up the web profile, a Zone for the team and an approved Grant for names.
+func (e *env) approvedGrant(team, zone string, names ...string) grant {
+	e.webProfile()
+	e.zone(zone, team)
+	return e.approve(e.requestGrant(team, "web", names...).ID)
+}
+
+func (e *env) eab(team, grantID string) eabToken {
+	var tok eabToken
+	e.call(e.member(team), "POST", "/api/v1/grants/"+grantID+"/eab-tokens", nil, http.StatusCreated, &tok)
+	return tok
+}
+
+func (e *env) acmeClient() *acme.Client {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	return &acme.Client{Key: key, DirectoryURL: e.url + "/acme/directory"}
+}
+
+// enroll registers a new ACME Account bound to the Grant using a fresh EAB Token.
+func (e *env) enroll(team, grantID string) *acme.Client {
+	e.t.Helper()
+	c := e.acmeClient()
+	tok := e.eab(team, grantID)
+	if _, err := c.Register(e.t.Context(), eabAccount(e.t, tok), nil); err != nil {
+		e.t.Fatalf("register: %v", err)
+	}
+	return c
+}
+
+func eabAccount(t *testing.T, tok eabToken) *acme.Account {
+	key, err := base64.RawURLEncoding.DecodeString(tok.HMACKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &acme.Account{ExternalAccountBinding: &acme.ExternalAccountBinding{KID: tok.KeyID, Key: key}}
+}
+
+func csrFor(t *testing.T, key crypto.Signer, names ...string) []byte {
+	t.Helper()
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: names[0]}, DNSNames: names}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return der
+}
+
+func ecKey() crypto.Signer {
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	return k
+}
+
+// obtain runs a full ACME order for names and returns the chain (leaf first).
+func obtain(ctx context.Context, c *acme.Client, key crypto.Signer, t *testing.T, names ...string) ([][]byte, error) {
+	var ids []acme.AuthzID
+	for _, n := range names {
+		ids = append(ids, acme.AuthzID{Type: "dns", Value: n})
+	}
+	order, err := c.AuthorizeOrder(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	chain, _, err := c.CreateCertFromOrder(ctx, order, csrFor(t, key, names...), true)
+	return chain, err
+}
+
+func (e *env) rootPool() *x509.CertPool {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(e.get("/ca/root.pem")) {
+		e.t.Fatal("no root certificate published")
+	}
+	return pool
+}
+
+func (e *env) verify(chain [][]byte, pool *x509.CertPool) *x509.Certificate {
+	e.t.Helper()
+	leaf, err := x509.ParseCertificate(chain[0])
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	inter := x509.NewCertPool()
+	for _, der := range chain[1:] {
+		c, _ := x509.ParseCertificate(der)
+		inter.AddCert(c)
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: pool, Intermediates: inter, CurrentTime: e.clock.Now(), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err != nil {
+		e.t.Fatalf("certificate does not chain to root: %v", err)
+	}
+	return leaf
+}
+
+func acmeProblem(t *testing.T, err error) string {
+	t.Helper()
+	var ae *acme.Error
+	switch e := err.(type) {
+	case *acme.Error:
+		ae = e
+	case *acme.OrderError:
+		if e.Problem != nil {
+			ae = e.Problem
+		}
+	}
+	if ae == nil {
+		t.Fatalf("expected ACME problem, got %v", err)
+	}
+	return ae.ProblemType
+}
+
+func pemDecode(b []byte) []byte {
+	p, _ := pem.Decode(b)
+	if p == nil {
+		return nil
+	}
+	return p.Bytes
+}

@@ -1,0 +1,29 @@
+# Example still-certs configuration.
+# TLS is expected to be terminated in front of still-certs for now; externalURL must be the public https URL.
+listen: ":8080"
+externalURL: "https://certs.example.corp"
+databasePath: "/var/lib/still-certs/still-certs.db"
+
+# 32 random bytes, base64. Prefer the STILL_CERTS_KEK environment variable over putting it here.
+# Generate with: head -c32 /dev/urandom | base64
+# keyEncryptionKey: ""
+
+oidc:
+  issuer: "https://login.example.corp/realms/corp"
+  clientID: "still-certs"
+  groupsClaim: "groups"
+  teamGroupPrefix: "still-certs-team-"
+  approverGroups: ["it-security"]
+  adminGroups: ["still-certs-admins"]
+  auditorGroups: ["auditors"]
+
+ca:
+  # import (default): use an Issuing CA signed by the corporate root.
+  mode: import
+  issuingCertFile: "/etc/still-certs/issuing.pem"
+  issuingKeyFile: "/etc/still-certs/issuing-key.pem"
+  rootCertFile: "/etc/still-certs/root.pem"
+  # generate: create a new Root + Issuing CA on first start; move the root key offline afterwards.
+  # mode: generate
+  # commonName: "Example Corp"
+  # rootKeyOut: "/var/lib/still-certs/root-key.pem"

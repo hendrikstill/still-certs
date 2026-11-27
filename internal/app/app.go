@@ -1,0 +1,277 @@
+// Package app wires all still-certs modules into a single HTTP handler.
+package app
+
+import (
+	"context"
+	"crypto/x509"
+	"database/sql"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/hendrikstill/still-certs/internal/acme"
+	"github.com/hendrikstill/still-certs/internal/api"
+	"github.com/hendrikstill/still-certs/internal/audit"
+	"github.com/hendrikstill/still-certs/internal/ca"
+	"github.com/hendrikstill/still-certs/internal/clock"
+	"github.com/hendrikstill/still-certs/internal/governance"
+	"github.com/hendrikstill/still-certs/internal/identity"
+	"github.com/hendrikstill/still-certs/internal/seal"
+	"github.com/hendrikstill/still-certs/internal/store"
+)
+
+type Config struct {
+	Listen       string `yaml:"listen"`
+	ExternalURL  string `yaml:"externalURL"`
+	DatabasePath string `yaml:"databasePath"`
+	// KeyEncryptionKey (32 bytes) encrypts secrets at rest. In the config file it is base64 under
+	// keyEncryptionKey, or supplied via the STILL_CERTS_KEK environment variable.
+	KeyEncryptionKey []byte     `yaml:"-"`
+	OIDC             OIDCConfig `yaml:"oidc"`
+	CA               CAConfig   `yaml:"ca"`
+}
+
+type OIDCConfig struct {
+	Issuer          string   `yaml:"issuer"`
+	ClientID        string   `yaml:"clientID"`
+	GroupsClaim     string   `yaml:"groupsClaim"`
+	TeamGroupPrefix string   `yaml:"teamGroupPrefix"`
+	ApproverGroups  []string `yaml:"approverGroups"`
+	AdminGroups     []string `yaml:"adminGroups"`
+	AuditorGroups   []string `yaml:"auditorGroups"`
+}
+
+// CAConfig selects how the Internal CA is set up. Mode "import" (default) loads an Issuing CA signed
+// by an existing corporate root; mode "generate" creates a new Root CA and Issuing CA on first start
+// and writes the root key to RootKeyOut for offline storage.
+type CAConfig struct {
+	Mode            string `yaml:"mode"`
+	CommonName      string `yaml:"commonName"`
+	RootKeyOut      string `yaml:"rootKeyOut"`
+	IssuingCertFile string `yaml:"issuingCertFile"`
+	IssuingKeyFile  string `yaml:"issuingKeyFile"`
+	RootCertFile    string `yaml:"rootCertFile"`
+}
+
+// LoadConfig reads a YAML config file; STILL_CERTS_KEK overrides keyEncryptionKey.
+func LoadConfig(path string) (Config, error) {
+	var raw struct {
+		Config           `yaml:",inline"`
+		KeyEncryptionKey string `yaml:"keyEncryptionKey"`
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	if err := yaml.Unmarshal(b, &raw); err != nil {
+		return Config{}, fmt.Errorf("parse config: %w", err)
+	}
+	cfg := raw.Config
+	kek := raw.KeyEncryptionKey
+	if env := os.Getenv("STILL_CERTS_KEK"); env != "" {
+		kek = env
+	}
+	if cfg.KeyEncryptionKey, err = base64.StdEncoding.DecodeString(kek); err != nil {
+		return Config{}, fmt.Errorf("keyEncryptionKey must be base64: %w", err)
+	}
+	if cfg.Listen == "" {
+		cfg.Listen = ":8443"
+	}
+	return cfg, nil
+}
+
+type Option func(*App)
+
+func WithClock(c clock.Clock) Option { return func(a *App) { a.clock = c } }
+
+type App struct {
+	clock   clock.Clock
+	db      *sql.DB
+	ca      *ca.CA
+	gov     *governance.Service
+	handler http.Handler
+}
+
+func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
+	a := &App{clock: clock.System{}}
+	for _, o := range opts {
+		o(a)
+	}
+	if cfg.ExternalURL == "" {
+		return nil, errors.New("externalURL is required")
+	}
+	base := strings.TrimSuffix(cfg.ExternalURL, "/")
+	sealer, err := seal.New(cfg.KeyEncryptionKey)
+	if err != nil {
+		return nil, err
+	}
+	if a.db, err = store.Open(cfg.DatabasePath); err != nil {
+		return nil, err
+	}
+	if a.ca, err = a.loadCA(ctx, cfg.CA, sealer); err != nil {
+		a.db.Close()
+		return nil, fmt.Errorf("certificate authority: %w", err)
+	}
+	auth, err := identity.New(ctx, identity.Config(cfg.OIDC), a.clock)
+	if err != nil {
+		a.db.Close()
+		return nil, fmt.Errorf("oidc: %w", err)
+	}
+	log := audit.New(a.db, a.clock)
+	a.gov = governance.New(a.db, log, a.clock, sealer, a.ca, base+"/crl")
+
+	mux := http.NewServeMux()
+	mux.Handle("/acme/", acme.New(a.gov, a.db, a.clock, base))
+	mux.Handle("/api/", api.New(a.gov, auth, log))
+	mux.HandleFunc("GET /crl", a.crl)
+	mux.HandleFunc("GET /ca/root.pem", a.rootPEM)
+	mux.HandleFunc("GET /ca/issuing.pem", a.issuingPEM)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
+	a.handler = mux
+	return a, nil
+}
+
+func (a *App) Handler() http.Handler { return a.handler }
+
+func (a *App) Close() error { return a.db.Close() }
+
+const sealIssuingKey = "issuing-ca-key"
+
+func (a *App) loadCA(ctx context.Context, cfg CAConfig, sealer *seal.Sealer) (*ca.CA, error) {
+	switch cfg.Mode {
+	case "", "import":
+		return importCA(cfg)
+	case "generate":
+		return a.generatedCA(ctx, cfg, sealer)
+	default:
+		return nil, fmt.Errorf("unknown CA mode %q", cfg.Mode)
+	}
+}
+
+func importCA(cfg CAConfig) (*ca.CA, error) {
+	certPEM, err := os.ReadFile(cfg.IssuingCertFile)
+	if err != nil {
+		return nil, err
+	}
+	keyPEM, err := os.ReadFile(cfg.IssuingKeyFile)
+	if err != nil {
+		return nil, err
+	}
+	issuing, err := ca.ParseCertPEM(certPEM)
+	if err != nil {
+		return nil, err
+	}
+	key, err := ca.ParseKeyPEM(keyPEM)
+	if err != nil {
+		return nil, err
+	}
+	var root *x509.Certificate
+	if cfg.RootCertFile != "" {
+		b, err := os.ReadFile(cfg.RootCertFile)
+		if err != nil {
+			return nil, err
+		}
+		if root, err = ca.ParseCertPEM(b); err != nil {
+			return nil, err
+		}
+	}
+	return ca.New(issuing, key, root)
+}
+
+// generatedCA loads the generated hierarchy from the database, creating it on first start.
+// The root private key is written to RootKeyOut once and never stored.
+func (a *App) generatedCA(ctx context.Context, cfg CAConfig, sealer *seal.Sealer) (*ca.CA, error) {
+	var rootPEM, issPEM string
+	var sealed []byte
+	err := a.db.QueryRowContext(ctx, `SELECT root_pem, issuing_pem, issuing_key_sealed FROM ca_state WHERE id = 1`).Scan(&rootPEM, &issPEM, &sealed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return a.createCA(ctx, cfg, sealer)
+	}
+	if err != nil {
+		return nil, err
+	}
+	root, err := ca.ParseCertPEM([]byte(rootPEM))
+	if err != nil {
+		return nil, err
+	}
+	issuing, err := ca.ParseCertPEM([]byte(issPEM))
+	if err != nil {
+		return nil, err
+	}
+	keyPEM, err := sealer.Open(sealed, sealIssuingKey)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt issuing key (wrong key encryption key?): %w", err)
+	}
+	key, err := ca.ParseKeyPEM(keyPEM)
+	if err != nil {
+		return nil, err
+	}
+	return ca.New(issuing, key, root)
+}
+
+func (a *App) createCA(ctx context.Context, cfg CAConfig, sealer *seal.Sealer) (*ca.CA, error) {
+	if cfg.RootKeyOut == "" {
+		return nil, errors.New("ca.rootKeyOut is required to generate a new Root CA")
+	}
+	name := cfg.CommonName
+	if name == "" {
+		name = "still-certs"
+	}
+	h, err := ca.Generate(name, a.clock.Now())
+	if err != nil {
+		return nil, err
+	}
+	rootKeyPEM, err := ca.KeyPEM(h.RootKey)
+	if err != nil {
+		return nil, err
+	}
+	issKeyPEM, err := ca.KeyPEM(h.IssuingKey)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(cfg.RootKeyOut, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("write root key: %w", err)
+	}
+	if _, err := f.Write(rootKeyPEM); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	if _, err := a.db.ExecContext(ctx, `INSERT INTO ca_state (id, root_pem, issuing_pem, issuing_key_sealed) VALUES (1, ?, ?, ?)`,
+		string(ca.CertPEM(h.Root.Raw)), string(ca.CertPEM(h.Issuing.Raw)), sealer.Seal(issKeyPEM, sealIssuingKey)); err != nil {
+		return nil, err
+	}
+	return ca.New(h.Issuing, h.IssuingKey, h.Root)
+}
+
+func (a *App) crl(w http.ResponseWriter, r *http.Request) {
+	der, err := a.gov.CRL(r.Context())
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/pkix-crl")
+	w.Write(der)
+}
+
+func (a *App) rootPEM(w http.ResponseWriter, r *http.Request) {
+	if a.ca.Root == nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-pem-file")
+	w.Write(ca.CertPEM(a.ca.Root.Raw))
+}
+
+func (a *App) issuingPEM(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/x-pem-file")
+	w.Write(ca.CertPEM(a.ca.Issuing.Raw))
+}

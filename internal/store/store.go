@@ -1,0 +1,109 @@
+// Package store opens the database and applies the schema.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+
+	_ "modernc.org/sqlite"
+)
+
+// DBTX is satisfied by *sql.DB and *sql.Tx.
+type DBTX interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS ca_state (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	root_pem TEXT NOT NULL,
+	issuing_pem TEXT NOT NULL,
+	issuing_key_sealed BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit_events (
+	seq INTEGER PRIMARY KEY,
+	time TEXT NOT NULL,
+	actor TEXT NOT NULL,
+	action TEXT NOT NULL,
+	subject TEXT NOT NULL,
+	details TEXT NOT NULL,
+	prev_hash TEXT NOT NULL,
+	hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS profiles (
+	name TEXT PRIMARY KEY,
+	spec TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS zones (
+	name TEXT PRIMARY KEY,
+	team TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS grants (
+	id TEXT PRIMARY KEY,
+	team TEXT NOT NULL,
+	names TEXT NOT NULL,
+	profile TEXT NOT NULL REFERENCES profiles(name),
+	status TEXT NOT NULL,
+	requested_by TEXT NOT NULL,
+	decided_by TEXT NOT NULL DEFAULT '',
+	comment TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	approved_at INTEGER,
+	expires_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS eab_tokens (
+	key_id TEXT PRIMARY KEY,
+	grant_id TEXT NOT NULL REFERENCES grants(id),
+	hmac_sealed BLOB NOT NULL,
+	expires_at INTEGER NOT NULL,
+	used_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS acme_accounts (
+	id TEXT PRIMARY KEY,
+	thumbprint TEXT NOT NULL UNIQUE,
+	jwk TEXT NOT NULL,
+	grant_id TEXT NOT NULL REFERENCES grants(id),
+	status TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS certificates (
+	serial TEXT PRIMARY KEY,
+	grant_id TEXT NOT NULL REFERENCES grants(id),
+	account_id TEXT NOT NULL REFERENCES acme_accounts(id),
+	names TEXT NOT NULL,
+	not_before INTEGER NOT NULL,
+	not_after INTEGER NOT NULL,
+	der BLOB NOT NULL,
+	revoked_at INTEGER,
+	reason INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS acme_orders (
+	id TEXT PRIMARY KEY,
+	account_id TEXT NOT NULL REFERENCES acme_accounts(id),
+	names TEXT NOT NULL,
+	status TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	cert_serial TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS acme_nonces (
+	value TEXT PRIMARY KEY,
+	expires_at INTEGER NOT NULL
+);
+`
+
+func Open(path string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return nil, err
+	}
+	// SQLite allows a single writer; one connection keeps transactions serialized.
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+	return db, nil
+}
