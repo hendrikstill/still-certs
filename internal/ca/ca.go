@@ -9,6 +9,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -103,6 +104,7 @@ type IssueRequest struct {
 	NotBefore    time.Time
 	Lifetime     time.Duration
 	CRLURL       string
+	IssuerURL    string
 }
 
 func (c *CA) Issue(req IssueRequest) (*x509.Certificate, error) {
@@ -120,6 +122,7 @@ func (c *CA) Issue(req IssueRequest) (*x509.Certificate, error) {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		CRLDistributionPoints: []string{req.CRLURL},
+		IssuingCertificateURL: []string{req.IssuerURL},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.Issuing, req.PublicKey, c.signer)
 	if err != nil {
@@ -162,6 +165,43 @@ func randomSerial() *big.Int {
 	s, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
 	return s.Add(s, big.NewInt(1))
 }
+
+// PKCS7 encodes certs as a degenerate, certificates-only PKCS #7 SignedData (RFC 2315, ".p7b").
+func PKCS7(certs [][]byte) ([]byte, error) {
+	var raw []byte
+	for _, c := range certs {
+		raw = append(raw, c...)
+	}
+	type contentInfo struct {
+		Type    asn1.ObjectIdentifier
+		Content asn1.RawValue `asn1:"explicit,optional,tag:0"`
+	}
+	signedData, err := asn1.Marshal(struct {
+		Version          int
+		DigestAlgorithms asn1.RawValue
+		ContentInfo      contentInfo
+		Certificates     asn1.RawValue
+		SignerInfos      asn1.RawValue
+	}{
+		Version:          1,
+		DigestAlgorithms: asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true},
+		ContentInfo:      contentInfo{Type: oidPKCS7Data},
+		Certificates:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: raw},
+		SignerInfos:      asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSet, IsCompound: true},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return asn1.Marshal(struct {
+		Type    asn1.ObjectIdentifier
+		Content asn1.RawValue
+	}{oidPKCS7SignedData, asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: signedData}})
+}
+
+var (
+	oidPKCS7Data       = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1}
+	oidPKCS7SignedData = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
+)
 
 func CertPEM(der []byte) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})

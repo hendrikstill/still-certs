@@ -132,7 +132,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("oidc: %w", err)
 	}
 	log := audit.New(a.db, a.clock)
-	a.gov = governance.New(a.db, log, a.clock, sealer, a.ca, base+"/crl", cfg.Tickets)
+	a.gov = governance.New(a.db, log, a.clock, sealer, a.ca, base, cfg.Tickets)
 
 	mux := http.NewServeMux()
 	mux.Handle("/acme/", acme.New(a.gov, a.db, a.clock, base))

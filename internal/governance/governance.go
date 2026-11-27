@@ -74,18 +74,19 @@ const (
 )
 
 type Service struct {
-	db      *sql.DB
-	audit   *audit.Log
-	clock   clock.Clock
-	sealer  *seal.Sealer
-	ca      *ca.CA
-	crlURL  string
-	eabTTL  time.Duration
-	tickets policy.TicketSystem
+	db        *sql.DB
+	audit     *audit.Log
+	clock     clock.Clock
+	sealer    *seal.Sealer
+	ca        *ca.CA
+	crlURL    string
+	issuerURL string
+	eabTTL    time.Duration
+	tickets   policy.TicketSystem
 }
 
-func New(db *sql.DB, log *audit.Log, c clock.Clock, s *seal.Sealer, authority *ca.CA, crlURL string, tickets policy.TicketSystem) *Service {
-	return &Service{db: db, audit: log, clock: c, sealer: s, ca: authority, crlURL: crlURL, eabTTL: DefaultEABTokenTTL, tickets: tickets}
+func New(db *sql.DB, log *audit.Log, c clock.Clock, s *seal.Sealer, authority *ca.CA, baseURL string, tickets policy.TicketSystem) *Service {
+	return &Service{db: db, audit: log, clock: c, sealer: s, ca: authority, crlURL: baseURL + "/crl", issuerURL: baseURL + "/ca/issuing.pem", eabTTL: DefaultEABTokenTTL, tickets: tickets}
 }
 
 func (s *Service) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
@@ -796,7 +797,7 @@ func (s *Service) Issue(ctx context.Context, accountID string, names []string, c
 		if !slices.Contains(names, cn) {
 			cn = names[0]
 		}
-		cert, err = s.ca.Issue(ca.IssueRequest{PublicKey: csr.PublicKey, Names: names, CommonName: cn, Organization: g.Organization, NotBefore: s.clock.Now().UTC().Truncate(time.Second), Lifetime: time.Duration(prof.CertificateLifetime), CRLURL: s.crlURL})
+		cert, err = s.ca.Issue(ca.IssueRequest{PublicKey: csr.PublicKey, Names: names, CommonName: cn, Organization: g.Organization, NotBefore: s.clock.Now().UTC().Truncate(time.Second), Lifetime: time.Duration(prof.CertificateLifetime), CRLURL: s.crlURL, IssuerURL: s.issuerURL})
 		if err != nil {
 			return err
 		}

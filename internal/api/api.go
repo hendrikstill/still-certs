@@ -38,6 +38,8 @@ func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log) 
 	a.handle("POST /api/v1/grants/{id}/revoke", a.revokeGrant)
 	a.handle("POST /api/v1/grants/{id}/eab-tokens", a.createEABToken)
 	a.handle("GET /api/v1/grants/{id}/certificates", a.listCertificates)
+	a.handle("GET /api/v1/certificates/{serial}", a.getCertificate)
+	a.mux.HandleFunc("GET /api/v1/certificates/{serial}/download", a.downloadCertificate)
 	a.handle("POST /api/v1/certificates/{serial}/revoke", a.revokeCertificate)
 	a.handle("GET /api/v1/audit", a.listAudit)
 	a.handle("GET /api/v1/audit/verify", a.verifyAudit)
@@ -199,6 +201,27 @@ func (a *API) createEABToken(r *http.Request, p identity.Principal) (int, any, e
 func (a *API) listCertificates(r *http.Request, p identity.Principal) (int, any, error) {
 	certs, err := a.gov.ListCertificates(r.Context(), p, r.PathValue("id"))
 	return http.StatusOK, certs, err
+}
+
+func (a *API) getCertificate(r *http.Request, p identity.Principal) (int, any, error) {
+	c, err := a.gov.GetCertificate(r.Context(), p, r.PathValue("serial"))
+	return http.StatusOK, c, err
+}
+
+func (a *API) downloadCertificate(w http.ResponseWriter, r *http.Request) {
+	p, err := a.auth.Authenticate(r)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, errorBody{"authentication required"})
+		return
+	}
+	d, err := a.gov.DownloadCertificate(r.Context(), p, r.PathValue("serial"), r.URL.Query().Get("format"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", d.ContentType)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+d.Filename+`"`)
+	w.Write(d.Body)
 }
 
 func (a *API) revokeCertificate(r *http.Request, p identity.Principal) (int, any, error) {
