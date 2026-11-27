@@ -50,8 +50,10 @@ type Notifier struct {
 	mailer Mailer
 	teams  TeamWebhooks
 	cfg    Config
-	stop   context.CancelFunc
-	wg     sync.WaitGroup
+	// nextScan is when the warnings scan runs next; only the worker goroutine uses it.
+	nextScan time.Time
+	stop     context.CancelFunc
+	wg       sync.WaitGroup
 }
 
 // New returns a Notifier; a nil mailer disables e-mail.
@@ -94,6 +96,9 @@ func (n *Notifier) Close() {
 }
 
 func (n *Notifier) tick(ctx context.Context) {
+	if err := n.scan(ctx); err != nil && ctx.Err() == nil {
+		slog.Error("notify: scan for warnings", "err", err)
+	}
 	if err := n.fanOut(ctx); err != nil && ctx.Err() == nil {
 		slog.Error("notify: route events", "err", err)
 	}

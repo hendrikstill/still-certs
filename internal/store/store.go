@@ -195,6 +195,18 @@ var migrations = []string{
 		created_at INTEGER NOT NULL,
 		rotated_at INTEGER
 	 );`,
+	// Time-based warnings, raised once per threshold (key) and bundled per Grant. sent_at is when the
+	// warning went out in a bundle; superseded ones were skipped because a nearer threshold was crossed too.
+	`CREATE TABLE warnings (
+		key TEXT PRIMARY KEY,
+		grant_id TEXT NOT NULL REFERENCES grants(id),
+		item TEXT NOT NULL,
+		deadline INTEGER NOT NULL,
+		raised_at INTEGER NOT NULL,
+		sent_at INTEGER,
+		superseded INTEGER NOT NULL DEFAULT 0
+	 );
+	 CREATE INDEX warnings_pending ON warnings (grant_id) WHERE sent_at IS NULL;`,
 }
 
 func migrate(db *sql.DB) error {

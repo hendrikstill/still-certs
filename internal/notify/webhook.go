@@ -52,6 +52,7 @@ type webhookEvent struct {
 	Team     webhookTeam       `json:"team"`
 	Grant    webhookGrant      `json:"grant"`
 	Fields   map[string]string `json:"fields,omitempty"`
+	Data     any               `json:"data,omitempty"`
 }
 
 type webhookTeam struct {
@@ -70,7 +71,7 @@ var errPermanent = errors.New("permanent")
 // webhooks returns the deliveries of m to the Team's webhook and the global webhooks subscribed to its category.
 func (n *Notifier) webhooks(ctx context.Context, tx store.DBTX, ev audit.Event, g grantInfo, m message) ([]delivery, error) {
 	body := webhookEvent{Type: ev.Action, Category: m.Category, Time: ev.Time, Actor: ev.Actor, Summary: m.Subject, Text: m.Intro, Comment: m.Quote, Link: m.Link,
-		Team: webhookTeam{g.Team, g.TeamName}, Grant: webhookGrant{g.ID, g.Names}, Fields: map[string]string{}}
+		Team: webhookTeam{g.Team, g.TeamName}, Grant: webhookGrant{g.ID, g.Names}, Fields: map[string]string{}, Data: m.Data}
 	for _, f := range m.Fields {
 		body.Fields[f[0]] = f[1]
 	}

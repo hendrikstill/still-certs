@@ -63,6 +63,8 @@ type message struct {
 	LinkText string
 	// Once, if set, suppresses the message when one with the same key was created within a day.
 	Once string
+	// Data is structured detail for webhooks, e.g. the list of warnings.
+	Data any
 }
 
 // failureNoticeInterval is how often one Machine's failed issuance is reported.
@@ -70,12 +72,13 @@ const failureNoticeInterval = 24 * time.Hour
 
 // eventDetails holds the audit details fields notifications use.
 type eventDetails struct {
-	Comment   string `json:"comment"`
-	Cause     string `json:"cause"`
-	AccountID string `json:"accountId"`
-	KeyID     string `json:"keyId"`
-	EABKeyID  string `json:"eabKeyId"`
-	Reason    any    `json:"reason"`
+	Comment   string    `json:"comment"`
+	Cause     string    `json:"cause"`
+	AccountID string    `json:"accountId"`
+	KeyID     string    `json:"keyId"`
+	EABKeyID  string    `json:"eabKeyId"`
+	Reason    any       `json:"reason"`
+	Warnings  []warning `json:"warnings"`
 }
 
 // route maps an audit event to the deliveries it causes; most events cause none.
@@ -167,6 +170,19 @@ func (n *Notifier) compose(ev audit.Event, d eventDetails) (message, bool) {
 		code, _ := d.Reason.(float64)
 		return message{Category: Security, Subject: "Certificate revoked", Fields: [][2]string{{"Serial", subjectID}, {"Reason", governance.ReasonName(int(code))}},
 			Intro: fmt.Sprintf("Certificate %s was revoked by %s.", subjectID, who), Link: n.link("cert", subjectID), LinkText: "Open the Certificate"}, true
+	case "grant.warnings_raised":
+		if len(d.Warnings) == 0 {
+			return message{}, false
+		}
+		m := message{Category: Warnings, Subject: d.Warnings[0].title(), Data: d.Warnings,
+			Intro: "Act on this warning to avoid an outage."}
+		if len(d.Warnings) > 1 {
+			m.Subject, m.Intro = fmt.Sprintf("%d warnings", len(d.Warnings)), "Act on these warnings to avoid an outage."
+		}
+		for _, w := range d.Warnings {
+			m.Fields = append(m.Fields, [2]string{w.title(), w.detail()})
+		}
+		return m, true
 	case "issuance.rejected":
 		machine := strings.TrimPrefix(ev.Actor, "acme-account:")
 		reason, _ := d.Reason.(string)
