@@ -39,6 +39,8 @@ func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log) 
 	a.handle("GET /api/v1/zones", a.listZones)
 	a.handle("GET /api/v1/grants", a.listGrants)
 	a.handle("POST /api/v1/grants", a.requestGrant)
+	a.handle("GET /api/v1/grants/queues", a.grantQueues)
+	a.handle("POST /api/v1/grants/bulk", a.bulkGrants)
 	a.handle("GET /api/v1/grants/{id}", a.getGrant)
 	a.handle("POST /api/v1/grants/{id}/approve", a.approveGrant)
 	a.handle("POST /api/v1/grants/{id}/reject", a.rejectGrant)
@@ -214,8 +216,22 @@ func (a *API) listGrants(r *http.Request, p identity.Principal) (int, any, error
 		return 0, nil, err
 	}
 	q := r.URL.Query()
-	gs, err := a.gov.ListGrants(r.Context(), p, governance.GrantFilter{Status: q.Get("status"), Team: q.Get("team")}, page)
+	gs, err := a.gov.ListGrants(r.Context(), p, governance.GrantFilter{Status: q.Get("status"), Team: q.Get("team"), Queue: q.Get("queue"), Q: q.Get("q")}, page)
 	return http.StatusOK, gs, err
+}
+
+func (a *API) grantQueues(r *http.Request, p identity.Principal) (int, any, error) {
+	counts, err := a.gov.GrantQueueCounts(r.Context(), p)
+	return http.StatusOK, counts, err
+}
+
+func (a *API) bulkGrants(r *http.Request, p identity.Principal) (int, any, error) {
+	var b governance.BulkAction
+	if err := decode(r, &b); err != nil {
+		return 0, nil, err
+	}
+	results, err := a.gov.BulkGrants(r.Context(), p, b)
+	return http.StatusOK, map[string]any{"results": results}, err
 }
 
 func (a *API) createProfile(r *http.Request, p identity.Principal) (int, any, error) {

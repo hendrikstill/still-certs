@@ -85,6 +85,9 @@ Everything is recorded in an append-only, hash-chained audit log that streams to
 26. As a Team member, I want to mark a Grant as "requires HTTP-01", so that issuance also checks that the workload actually serves the name, where still-certs can reach it.
 27. As an Approver, I want to see pending Grant requests with their names, Profile, wildcard flag and HTTP-01 setting, so that I can decide quickly.
 28. As an Approver, I want to approve or reject a Grant with a comment, so that the decision and its reason are recorded.
+28a. As an Approver, I want the Grants page as a Triage inbox of work queues with counts, so that I work through what needs attention among thousands of Grants. The queues are: Decide (Pending; Waiting > 3 days), Review (Ending within 30 days; Active wildcards), Clean up (Never enrolled: approved > 14 days ago and no Machine; Idle: no issuance for 90 days) and Browse (All active; Everything). Each queue can be filtered by name, Team or ticket key. Team members keep the plain Grants list.
+28b. As an Approver, I want to approve, reject or revoke selected Grants in bulk with one shared mandatory comment, so that routine decisions don't take one click per Grant. Bulk approval first lists every name with wildcards highlighted; bulk revocation is confirmed by typing the number of Grants. Each Grant gets its own audit event. The action is applied to every Grant that allows it, and the Grants that failed are reported with the reason.
+28c. As an Approver, I want to send a notice to the Teams of selected Grants ("Notify Teams"), so that I can ask them to renew, enroll or clean up. Built after notifications; open questions: recipients (Warnings category plus Team webhook, one message per address), subject and free text with per-queue templates, and a `grant.notice_sent` audit event per Grant.
 29. As a Team member, I want to be notified (email and webhook) when my Grant is approved or rejected, so that I can proceed.
 30. As an Approver, I want to be notified when a Grant request or Revision is waiting, with waiting requests repeated in my daily Digest with their age, and escalated to the IT-Security mailbox after 3 working days, so that requests don't stall.
 31. As a Team member, I want every change to a Grant (names, Profile, Certificate Subject, Notification Addresses, ticket keys) to create a Grant Revision that requires approval, while the current Grant stays valid, so that changes never cause downtime and are always reviewed.
@@ -242,6 +245,7 @@ Everything is recorded in an append-only, hash-chained audit log that streams to
   | Page size | 100 (max 500) |
   | Profile grace period | 60 days |
   | EAB Token TTL | 24h |
+  | Triage queues | waiting > 3 days, ending within 30 days, never enrolled after 14 days, idle after 90 days |
 
 ## Testing Decisions
 
@@ -297,4 +301,5 @@ Everything is recorded in an append-only, hash-chained audit log that streams to
 - One Grant per ACME Account means one cert-manager Issuer or Traefik resolver per Grant. This is accepted.
 - The UI should make the approval view especially clear: wildcard names, HTTP-01 setting, Profile Version, Zones, ticket links.
 - The UI prototype (`internal/ui/prototype/console.prototype.html` on branch `prototype/ui-variants`) is the visual reference for the real UI.
+- Grants at scale: the prototype on branch `prototype/itsec-grants-at-scale` compared a Triage inbox, a query-and-facets table and a Team posture view for thousands of Grants. Verdict: the Triage inbox (stories 28a–28c).
 - Open: whether assigning a nested Zone that breaks another Team's active Grants is blocked or only warned (prototype warns). Zones can only be assigned to registered Teams.

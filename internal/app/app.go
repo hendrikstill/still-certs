@@ -38,6 +38,8 @@ type Config struct {
 	CA               CAConfig   `yaml:"ca"`
 	// Tickets configures deep links from Grants to a ticket system such as Jira.
 	Tickets TicketConfig `yaml:"tickets"`
+	// Triage sets the thresholds of the Approver's Grant queues.
+	Triage governance.Triage `yaml:"triage"`
 }
 
 type TicketConfig = policy.TicketSystem
@@ -127,7 +129,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("certificate authority: %w", err)
 	}
 	log := audit.New(a.db, a.clock)
-	a.gov = governance.New(a.db, log, a.clock, sealer, a.ca, base, cfg.Tickets)
+	a.gov = governance.New(a.db, log, a.clock, sealer, a.ca, base, cfg.Tickets, cfg.Triage)
 	auth, err := identity.New(ctx, identity.Config(cfg.OIDC), a.clock, a.gov)
 	if err != nil {
 		a.db.Close()

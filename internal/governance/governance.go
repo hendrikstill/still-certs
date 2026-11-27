@@ -84,10 +84,12 @@ type Service struct {
 	issuerURL string
 	eabTTL    time.Duration
 	tickets   policy.TicketSystem
+	triage    Triage
 }
 
-func New(db *sql.DB, log *audit.Log, c clock.Clock, s *seal.Sealer, authority *ca.CA, baseURL string, tickets policy.TicketSystem) *Service {
-	return &Service{db: db, audit: log, clock: c, sealer: s, ca: authority, crlURL: baseURL + "/crl", issuerURL: baseURL + "/ca/issuing.pem", eabTTL: DefaultEABTokenTTL, tickets: tickets}
+func New(db *sql.DB, log *audit.Log, c clock.Clock, s *seal.Sealer, authority *ca.CA, baseURL string, tickets policy.TicketSystem, triage Triage) *Service {
+	return &Service{db: db, audit: log, clock: c, sealer: s, ca: authority, crlURL: baseURL + "/crl", issuerURL: baseURL + "/ca/issuing.pem", eabTTL: DefaultEABTokenTTL, tickets: tickets,
+		triage: triage.withDefaults()}
 }
 
 func (s *Service) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
@@ -276,6 +278,9 @@ type Grant struct {
 	Tickets      []TicketRef `json:"tickets"`
 	// Justification is why the requester needs the Grant, shown to Approvers.
 	Justification string `json:"justification,omitempty"`
+	// Machines counts the active Machines; LastIssuedAt is the newest Certificate's issuance.
+	Machines     int        `json:"machines"`
+	LastIssuedAt *time.Time `json:"lastIssuedAt,omitempty"`
 }
 
 // TicketRef is a ticket key with its deep link into the configured ticket system.
@@ -394,14 +399,17 @@ func commonName(requested string, names []string) (string, error) {
 	return cn, nil
 }
 
-const grantColumns = `id, team, names, profile, status, requested_by, decided_by, comment, created_at, approved_at, expires_at, common_name, organization, contacts, tickets, justification, decided_at, revoked_at`
+const grantColumns = `id, team, names, profile, status, requested_by, decided_by, comment, created_at, approved_at, expires_at, common_name, organization, contacts, tickets, justification, decided_at, revoked_at,
+	(SELECT COUNT(*) FROM acme_accounts a WHERE a.grant_id = grants.id AND a.status != '` + AccountDeactivated + `'),
+	(SELECT MAX(c.not_before) FROM certificates c WHERE c.grant_id = grants.id)`
 
 func (s *Service) scanGrant(row scanner) (Grant, error) {
 	var g Grant
 	var names, contacts, tickets string
 	var created int64
-	var approved, expires, decided, revoked sql.NullInt64
-	err := row.Scan(&g.ID, &g.Team, &names, &g.Profile, &g.Status, &g.RequestedBy, &g.DecidedBy, &g.Comment, &created, &approved, &expires, &g.CommonName, &g.Organization, &contacts, &tickets, &g.Justification, &decided, &revoked)
+	var approved, expires, decided, revoked, lastIssued sql.NullInt64
+	err := row.Scan(&g.ID, &g.Team, &names, &g.Profile, &g.Status, &g.RequestedBy, &g.DecidedBy, &g.Comment, &created, &approved, &expires, &g.CommonName, &g.Organization, &contacts, &tickets, &g.Justification, &decided, &revoked,
+		&g.Machines, &lastIssued)
 	if err != nil {
 		return g, err
 	}
@@ -412,7 +420,7 @@ func (s *Service) scanGrant(row scanner) (Grant, error) {
 	json.Unmarshal([]byte(tickets), &keys)
 	g.Tickets = s.ticketRefs(keys)
 	g.CreatedAt = time.Unix(0, created).UTC()
-	g.ApprovedAt, g.ExpiresAt, g.DecidedAt, g.RevokedAt = fromUnix(approved), fromUnix(expires), fromUnix(decided), fromUnix(revoked)
+	g.ApprovedAt, g.ExpiresAt, g.DecidedAt, g.RevokedAt, g.LastIssuedAt = fromUnix(approved), fromUnix(expires), fromUnix(decided), fromUnix(revoked), fromUnix(lastIssued)
 	if g.Status == GrantApproved && g.ExpiresAt != nil && !s.clock.Now().Before(*g.ExpiresAt) {
 		g.Status = GrantExpired
 	}
@@ -441,6 +449,9 @@ func (s *Service) GetGrant(ctx context.Context, p identity.Principal, id string)
 type GrantFilter struct {
 	Status string
 	Team   string
+	// Queue is one of Queues; Q searches names, Team and ticket keys.
+	Queue string
+	Q     string
 }
 
 // ListGrants returns a page of the Grants the principal may read, newest first.
@@ -458,6 +469,14 @@ func (s *Service) ListGrants(ctx context.Context, p identity.Principal, f GrantF
 	default:
 		w.add("status = ?", f.Status)
 	}
+	if f.Queue != "" {
+		cond, args, ok := s.queueCond(f.Queue)
+		if !ok {
+			return paging.Page[Grant]{}, errf(KindInvalid, "unknown queue %q, want one of %v", f.Queue, Queues)
+		}
+		w.add(cond, args...)
+	}
+	w.addSearch(f.Q)
 	cond, args, tail := page.SQL("created_at", "id")
 	w.add(cond, args...)
 	rows, err := s.db.QueryContext(ctx, `SELECT `+grantColumns+` FROM grants`+w.String()+tail, w.args...)
