@@ -76,3 +76,15 @@ func TestUnauthenticatedRequestsAreRejected(t *testing.T) {
 	e.call("", "GET", "/api/v1/zones", nil, http.StatusUnauthorized, nil)
 	e.call("not-a-token", "GET", "/api/v1/zones", nil, http.StatusUnauthorized, nil)
 }
+
+func TestWildcardMayNotCoverAnotherTeamsZone(t *testing.T) {
+	e := newEnv(t)
+	e.call(e.approver(), "POST", "/api/v1/profiles", profileReq{
+		Name: "wild", KeyAlgorithms: []keyRule{{"ECDSA", 256}}, AllowWildcards: true,
+	}, http.StatusCreated, nil)
+	e.zone("corp", "platform")
+	e.zone("shop.corp", "shop")
+	// *.corp would be valid for shop.corp, which belongs to shop.
+	e.call(e.member("platform"), "POST", "/api/v1/grants", map[string]any{"team": "platform", "names": []string{"*.corp"}, "profile": "wild"}, http.StatusUnprocessableEntity, nil)
+	e.call(e.member("shop"), "POST", "/api/v1/grants", map[string]any{"team": "shop", "names": []string{"*.shop.corp"}, "profile": "wild"}, http.StatusCreated, nil)
+}

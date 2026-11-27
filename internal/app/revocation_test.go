@@ -118,3 +118,24 @@ func TestAuditLogIsReadableByAuditorsAndDetectsTampering(t *testing.T) {
 		t.Error("tampered audit chain reported valid")
 	}
 }
+
+func TestGrantRevocationAuditsEachCertificateAndAccount(t *testing.T) {
+	e := newEnv(t)
+	g := e.approvedGrant("shop", "shop.corp", "www.shop.corp")
+	leaf := e.issue("shop", g.ID)
+	e.call(e.approver(), "POST", "/api/v1/grants/"+g.ID+"/revoke", map[string]bool{"revokeCertificates": true}, http.StatusOK, nil)
+
+	var events []struct {
+		Action  string `json:"action"`
+		Subject string `json:"subject"`
+	}
+	e.call(e.auditor(), "GET", "/api/v1/audit", nil, http.StatusOK, &events)
+	var certRevoked, accountDeactivated bool
+	for _, ev := range events {
+		certRevoked = certRevoked || (ev.Action == "certificate.revoked" && ev.Subject == "certificate:"+leaf.SerialNumber.Text(16))
+		accountDeactivated = accountDeactivated || ev.Action == "acme_account.deactivated"
+	}
+	if !certRevoked || !accountDeactivated {
+		t.Errorf("certificate.revoked=%v acme_account.deactivated=%v, want both audited", certRevoked, accountDeactivated)
+	}
+}

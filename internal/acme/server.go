@@ -24,6 +24,7 @@ import (
 
 	"github.com/hendrikstill/still-certs/internal/clock"
 	"github.com/hendrikstill/still-certs/internal/governance"
+	"github.com/hendrikstill/still-certs/internal/store"
 )
 
 const (
@@ -388,6 +389,13 @@ func (s *Server) keyChange(w http.ResponseWriter, r *http.Request) {
 	}
 	jwkJSON, _ := json.Marshal(ih.JSONWebKey)
 	acct, err := s.gov.ChangeAccountKey(r.Context(), req.account.ID, newThumb, string(jwkJSON))
+	if governance.KindOf(err) == governance.KindConflict {
+		if other, err := s.gov.AccountByThumbprint(r.Context(), newThumb); err == nil {
+			w.Header().Set("Location", s.url("account/"+other.ID))
+		}
+		s.problem(w, r, http.StatusConflict, "malformed", "new key is already in use by an account")
+		return
+	}
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -523,6 +531,8 @@ func (s *Server) authz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+var errOrderNotReady = errors.New("order not ready")
+
 func (s *Server) finalize(w http.ResponseWriter, r *http.Request) {
 	req, ok := s.authenticate(w, r, byKID)
 	if !ok {
@@ -549,16 +559,25 @@ func (s *Server) finalize(w http.ResponseWriter, r *http.Request) {
 		s.problem(w, r, http.StatusBadRequest, "badCSR", "csr is not base64url")
 		return
 	}
-	cert, err := s.gov.Issue(r.Context(), req.account.ID, o.Names, csr)
+	cert, err := s.gov.Issue(r.Context(), req.account.ID, o.Names, csr, func(tx store.DBTX, serial string) error {
+		res, err := tx.ExecContext(r.Context(), `UPDATE acme_orders SET status = 'valid', cert_serial = ? WHERE id = ? AND status = 'ready'`, serial, o.ID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return errOrderNotReady
+		}
+		return nil
+	})
+	if errors.Is(err, errOrderNotReady) {
+		s.problem(w, r, http.StatusForbidden, "orderNotReady", "order is not ready for finalization")
+		return
+	}
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
 	o.Status, o.CertSerial = "valid", governance.SerialString(cert.SerialNumber)
-	if _, err := s.db.ExecContext(r.Context(), `UPDATE acme_orders SET status = ?, cert_serial = ? WHERE id = ?`, o.Status, o.CertSerial, o.ID); err != nil {
-		s.fail(w, r, err)
-		return
-	}
 	s.writeOrder(w, r, http.StatusOK, o)
 }
 

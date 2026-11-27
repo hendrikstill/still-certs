@@ -3,6 +3,9 @@ package app_test
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
+	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -84,4 +87,39 @@ func TestAccountKeyRollover(t *testing.T) {
 		t.Fatalf("issuance with new account key: %v", err)
 	}
 	e.verify(chain, e.rootPool())
+}
+
+func TestConcurrentFinalizeIssuesOneCertificate(t *testing.T) {
+	e := newEnv(t)
+	g := e.approvedGrant("shop", "shop.corp", "www.shop.corp")
+	c := e.enroll("shop", g.ID)
+	order, err := c.AuthorizeOrder(t.Context(), []acme.AuthzID{{Type: "dns", Value: "www.shop.corp"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr := csrFor(t, ecKey(), "www.shop.corp")
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() { c.CreateCertFromOrder(t.Context(), order, csr, false) })
+	}
+	wg.Wait()
+	var certs []struct{}
+	e.call(e.member("shop"), "GET", "/api/v1/grants/"+g.ID+"/certificates", nil, http.StatusOK, &certs)
+	if len(certs) != 1 {
+		t.Errorf("one order produced %d certificates", len(certs))
+	}
+}
+
+func TestKeyRolloverToAnotherAccountsKeyConflicts(t *testing.T) {
+	e := newEnv(t)
+	g := e.approvedGrant("shop", "shop.corp", "www.shop.corp")
+	a, b := e.enroll("shop", g.ID), e.enroll("shop", g.ID)
+	if _, err := a.GetReg(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+	err := a.AccountKeyRollover(t.Context(), b.Key)
+	var ae *acme.Error
+	if !errors.As(err, &ae) || ae.StatusCode != http.StatusConflict {
+		t.Errorf("rollover to an existing account's key: %v, want 409", err)
+	}
 }

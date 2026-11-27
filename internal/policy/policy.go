@@ -101,9 +101,19 @@ func NormalizeName(name string) (string, error) {
 
 func IsWildcard(name string) bool { return strings.HasPrefix(name, "*.") }
 
-// ZoneOwner returns the Team owning name: the Team of its most specific Zone.
+// ZoneOwner returns the Team owning name: the Team of its most specific Zone. A wildcard has no
+// owner if it would also match a Zone of another Team (a Zone exactly one label below its base).
 func ZoneOwner(zones map[string]string, name string) (team string, ok bool) {
 	n := strings.TrimPrefix(name, "*.")
+	if IsWildcard(name) {
+		team, ok = ZoneOwner(zones, n)
+		for z, t := range zones {
+			if t != team && strings.HasSuffix(z, "."+n) && !strings.Contains(strings.TrimSuffix(z, "."+n), ".") {
+				return "", false
+			}
+		}
+		return team, ok
+	}
 	for {
 		if t, found := zones[n]; found {
 			return t, true

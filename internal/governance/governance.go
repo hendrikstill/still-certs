@@ -407,18 +407,53 @@ func (s *Service) RevokeGrant(ctx context.Context, p identity.Principal, id stri
 		if _, err := tx.ExecContext(ctx, `UPDATE grants SET status = ? WHERE id = ?`, g.Status, g.ID); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE acme_accounts SET status = ? WHERE grant_id = ?`, AccountDeactivated, g.ID); err != nil {
+		accounts, err := idsWhere(ctx, tx, `SELECT id FROM acme_accounts WHERE grant_id = ? AND status != ?`, g.ID, AccountDeactivated)
+		if err != nil {
 			return err
 		}
-		if r.RevokeCertificates {
-			if _, err := tx.ExecContext(ctx, `UPDATE certificates SET revoked_at = ?, reason = ? WHERE grant_id = ? AND revoked_at IS NULL`,
-				unix(s.clock.Now()), reasonCessationOfOperation, g.ID); err != nil {
+		for _, id := range accounts {
+			if _, err := tx.ExecContext(ctx, `UPDATE acme_accounts SET status = ? WHERE id = ?`, AccountDeactivated, id); err != nil {
 				return err
+			}
+			if err := s.audit.Append(ctx, tx, userActor(p), "acme_account.deactivated", "grant:"+g.ID, map[string]string{"accountId": id, "cause": "grant revoked"}); err != nil {
+				return err
+			}
+		}
+		if r.RevokeCertificates {
+			serials, err := idsWhere(ctx, tx, `SELECT serial FROM certificates WHERE grant_id = ? AND revoked_at IS NULL`, g.ID)
+			if err != nil {
+				return err
+			}
+			for _, serial := range serials {
+				if _, err := tx.ExecContext(ctx, `UPDATE certificates SET revoked_at = ?, reason = ? WHERE serial = ?`,
+					unix(s.clock.Now()), reasonCessationOfOperation, serial); err != nil {
+					return err
+				}
+				if err := s.audit.Append(ctx, tx, userActor(p), "certificate.revoked", "certificate:"+serial, map[string]any{"reason": reasonCessationOfOperation, "cause": "grant revoked"}); err != nil {
+					return err
+				}
 			}
 		}
 		return s.audit.Append(ctx, tx, userActor(p), "grant.revoked", "grant:"+g.ID, r)
 	})
 	return g, err
+}
+
+func idsWhere(ctx context.Context, tx store.DBTX, query string, args ...any) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // ---- EAB Tokens and ACME Accounts ----
@@ -503,8 +538,10 @@ func (s *Service) RedeemEABToken(ctx context.Context, keyID, thumbprint, jwk str
 			acct.ID, thumbprint, jwk, acct.GrantID, acct.Status, unix(now)); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE eab_tokens SET used_at = ? WHERE key_id = ?`, unix(now), keyID); err != nil {
+		if res, err := tx.ExecContext(ctx, `UPDATE eab_tokens SET used_at = ? WHERE key_id = ? AND used_at IS NULL`, unix(now), keyID); err != nil {
 			return err
+		} else if n, _ := res.RowsAffected(); n != 1 {
+			return errf(KindUnauthorized, "EAB token already used")
 		}
 		return s.audit.Append(ctx, tx, accountActor(acct.ID), "acme_account.registered", "grant:"+g.ID, map[string]string{"eabKeyId": keyID, "thumbprint": thumbprint})
 	})
@@ -553,7 +590,7 @@ func (s *Service) ChangeAccountKey(ctx context.Context, id, thumbprint, jwk stri
 			return err
 		}
 		if _, err := s.accountWhere(ctx, tx, "thumbprint", thumbprint); err == nil {
-			return errf(KindInvalid, "new key is already in use by an account")
+			return errf(KindConflict, "new key is already in use by an account")
 		}
 		a.JWK = jwk
 		if _, err := tx.ExecContext(ctx, `UPDATE acme_accounts SET thumbprint = ?, jwk = ? WHERE id = ?`, thumbprint, jwk, a.ID); err != nil {
@@ -615,7 +652,9 @@ func (s *Service) AuthorizeOrder(ctx context.Context, accountID string, names []
 	return out, err
 }
 
-func (s *Service) Issue(ctx context.Context, accountID string, names []string, csrDER []byte) (*x509.Certificate, error) {
+// Issue signs a certificate for the account. record runs inside the issuing transaction with the new
+// serial (the ACME order claims itself there); if it fails, nothing is persisted or returned.
+func (s *Service) Issue(ctx context.Context, accountID string, names []string, csrDER []byte, record func(tx store.DBTX, serial string) error) (*x509.Certificate, error) {
 	var cert *x509.Certificate
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		g, prof, names, err := s.authorize(ctx, tx, accountID, names)
@@ -637,6 +676,9 @@ func (s *Service) Issue(ctx context.Context, accountID string, names []string, c
 		serial := SerialString(cert.SerialNumber)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO certificates (serial, grant_id, account_id, names, not_before, not_after, der) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 			serial, g.ID, accountID, string(namesJSON), unix(cert.NotBefore), unix(cert.NotAfter), cert.Raw); err != nil {
+			return err
+		}
+		if err := record(tx, serial); err != nil {
 			return err
 		}
 		return s.audit.Append(ctx, tx, accountActor(accountID), "certificate.issued", "certificate:"+serial,
@@ -791,9 +833,6 @@ func (s *Service) revokeCert(ctx context.Context, serial string, reason int, act
 		}
 		if c.RevokedAt != nil {
 			return errf(KindConflict, "certificate is already revoked")
-		}
-		if reason < 0 || reason > 10 || reason == 7 {
-			return errf(KindInvalid, "invalid revocation reason %d", reason)
 		}
 		now := s.clock.Now().UTC()
 		c.RevokedAt, c.Reason = &now, reason
