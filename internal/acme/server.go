@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -234,7 +235,21 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, mode keyMo
 		return nil, false
 	}
 	req.payload = payload
+	if req.account.ID != "" {
+		if err := s.gov.TouchAccount(r.Context(), req.account.ID, clientOf(r)); err != nil {
+			s.fail(w, r, err)
+			return nil, false
+		}
+	}
 	return req, true
+}
+
+func clientOf(r *http.Request) governance.Client {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
+	}
+	return governance.Client{IP: ip, UserAgent: r.UserAgent()}
 }
 
 func thumbprint(jwk *jose.JSONWebKey) (string, error) {
@@ -262,6 +277,7 @@ func (s *Server) newAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	var p struct {
 		OnlyReturnExisting     bool            `json:"onlyReturnExisting"`
+		Contact                []string        `json:"contact"`
 		ExternalAccountBinding json.RawMessage `json:"externalAccountBinding"`
 	}
 	if err := json.Unmarshal(req.payload, &p); err != nil {
@@ -299,7 +315,7 @@ func (s *Server) newAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jwkJSON, _ := json.Marshal(req.jwk)
-	acct, err := s.gov.RedeemEABToken(r.Context(), eh.KeyID, thumb, string(jwkJSON), func(hmacKey []byte) error {
+	acct, err := s.gov.RedeemEABToken(r.Context(), eh.KeyID, thumb, string(jwkJSON), p.Contact, clientOf(r), func(hmacKey []byte) error {
 		inner, err := eab.Verify(hmacKey)
 		if err != nil {
 			return errors.New("bad MAC")
@@ -417,14 +433,15 @@ type orderRecord struct {
 	Status     string
 	ExpiresAt  time.Time
 	CertSerial string
+	CreatedAt  time.Time
 }
 
 func (s *Server) loadOrder(ctx context.Context, id, accountID string) (orderRecord, error) {
 	var o orderRecord
 	var names string
-	var exp int64
-	err := s.db.QueryRowContext(ctx, `SELECT id, account_id, names, status, expires_at, cert_serial FROM acme_orders WHERE id = ?`, id).
-		Scan(&o.ID, &o.AccountID, &names, &o.Status, &exp, &o.CertSerial)
+	var exp, created int64
+	err := s.db.QueryRowContext(ctx, `SELECT id, account_id, names, status, expires_at, cert_serial, created_at FROM acme_orders WHERE id = ?`, id).
+		Scan(&o.ID, &o.AccountID, &names, &o.Status, &exp, &o.CertSerial, &created)
 	if err == sql.ErrNoRows || (err == nil && o.AccountID != accountID) {
 		return o, &governance.Error{Kind: governance.KindNotFound, Msg: "order not found"}
 	}
@@ -432,7 +449,7 @@ func (s *Server) loadOrder(ctx context.Context, id, accountID string) (orderReco
 		return o, err
 	}
 	json.Unmarshal([]byte(names), &o.Names)
-	o.ExpiresAt = time.Unix(0, exp).UTC()
+	o.ExpiresAt, o.CreatedAt = time.Unix(0, exp).UTC(), time.Unix(0, created).UTC()
 	return o, nil
 }
 
@@ -484,10 +501,11 @@ func (s *Server) newOrder(w http.ResponseWriter, r *http.Request) {
 	}
 	b := make([]byte, 12)
 	rand.Read(b)
-	o := orderRecord{ID: base64.RawURLEncoding.EncodeToString(b), AccountID: req.account.ID, Names: names, Status: "ready", ExpiresAt: s.clock.Now().Add(orderTTL).UTC()}
+	now := s.clock.Now().UTC()
+	o := orderRecord{ID: base64.RawURLEncoding.EncodeToString(b), AccountID: req.account.ID, Names: names, Status: "ready", ExpiresAt: now.Add(orderTTL), CreatedAt: now}
 	namesJSON, _ := json.Marshal(names)
-	if _, err := s.db.ExecContext(r.Context(), `INSERT INTO acme_orders (id, account_id, names, status, expires_at) VALUES (?, ?, ?, ?, ?)`,
-		o.ID, o.AccountID, string(namesJSON), o.Status, o.ExpiresAt.UnixNano()); err != nil {
+	if _, err := s.db.ExecContext(r.Context(), `INSERT INTO acme_orders (id, account_id, names, status, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		o.ID, o.AccountID, string(namesJSON), o.Status, o.ExpiresAt.UnixNano(), now.UnixNano()); err != nil {
 		s.fail(w, r, err)
 		return
 	}
@@ -559,7 +577,7 @@ func (s *Server) finalize(w http.ResponseWriter, r *http.Request) {
 		s.problem(w, r, http.StatusBadRequest, "badCSR", "csr is not base64url")
 		return
 	}
-	cert, err := s.gov.Issue(r.Context(), req.account.ID, o.Names, csr, func(tx store.DBTX, serial string) error {
+	cert, err := s.gov.Issue(r.Context(), req.account.ID, o.Names, csr, governance.Order{ID: o.ID, CreatedAt: o.CreatedAt}, clientOf(r), func(tx store.DBTX, serial string) error {
 		res, err := tx.ExecContext(r.Context(), `UPDATE acme_orders SET status = 'valid', cert_serial = ? WHERE id = ? AND status = 'ready'`, serial, o.ID)
 		if err != nil {
 			return err

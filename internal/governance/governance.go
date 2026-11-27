@@ -605,8 +605,8 @@ func (s *Service) CreateEABToken(ctx context.Context, p identity.Principal, gran
 		key := make([]byte, 32)
 		rand.Read(key)
 		tok = EABToken{KeyID: newID("eab_"), HMACKey: base64.RawURLEncoding.EncodeToString(key), ExpiresAt: s.clock.Now().Add(s.eabTTL).UTC()}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO eab_tokens (key_id, grant_id, hmac_sealed, expires_at) VALUES (?, ?, ?, ?)`,
-			tok.KeyID, g.ID, s.sealer.Seal(key, sealEAB), unix(tok.ExpiresAt)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO eab_tokens (key_id, grant_id, hmac_sealed, expires_at, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+			tok.KeyID, g.ID, s.sealer.Seal(key, sealEAB), unix(tok.ExpiresAt), p.Subject, unix(s.clock.Now())); err != nil {
 			return err
 		}
 		return s.audit.Append(ctx, tx, userActor(p), "eab_token.created", "grant:"+g.ID, map[string]any{"keyId": tok.KeyID, "expiresAt": tok.ExpiresAt})
@@ -623,7 +623,7 @@ type Account struct {
 
 // RedeemEABToken creates an ACME Account bound to the token's Grant. verify must check the
 // EAB signature with the token's HMAC key. The token can be redeemed exactly once.
-func (s *Service) RedeemEABToken(ctx context.Context, keyID, thumbprint, jwk string, verify func(hmacKey []byte) error) (Account, error) {
+func (s *Service) RedeemEABToken(ctx context.Context, keyID, thumbprint, jwk string, contact []string, client Client, verify func(hmacKey []byte) error) (Account, error) {
 	var acct Account
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		var grantID string
@@ -659,8 +659,12 @@ func (s *Service) RedeemEABToken(ctx context.Context, keyID, thumbprint, jwk str
 			return errf(KindUnauthorized, "grant is %s", g.Status)
 		}
 		acct = Account{ID: newID("acc_"), GrantID: g.ID, Status: AccountValid, JWK: jwk}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO acme_accounts (id, thumbprint, jwk, grant_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-			acct.ID, thumbprint, jwk, acct.GrantID, acct.Status, unix(now)); err != nil {
+		if contact == nil {
+			contact = []string{}
+		}
+		contactJSON, _ := json.Marshal(contact)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO acme_accounts (id, thumbprint, jwk, grant_id, status, created_at, eab_key_id, contact, last_seen_at, last_ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			acct.ID, thumbprint, jwk, acct.GrantID, acct.Status, unix(now), keyID, string(contactJSON), unix(now), client.IP, client.UserAgent); err != nil {
 			return err
 		}
 		if res, err := tx.ExecContext(ctx, `UPDATE eab_tokens SET used_at = ? WHERE key_id = ? AND used_at IS NULL`, unix(now), keyID); err != nil {
@@ -779,7 +783,7 @@ func (s *Service) AuthorizeOrder(ctx context.Context, accountID string, names []
 
 // Issue signs a certificate for the account. record runs inside the issuing transaction with the new
 // serial (the ACME order claims itself there); if it fails, nothing is persisted or returned.
-func (s *Service) Issue(ctx context.Context, accountID string, names []string, csrDER []byte, record func(tx store.DBTX, serial string) error) (*x509.Certificate, error) {
+func (s *Service) Issue(ctx context.Context, accountID string, names []string, csrDER []byte, order Order, client Client, record func(tx store.DBTX, serial string) error) (*x509.Certificate, error) {
 	var cert *x509.Certificate
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		g, prof, names, err := s.authorize(ctx, tx, accountID, names)
@@ -801,10 +805,15 @@ func (s *Service) Issue(ctx context.Context, accountID string, names []string, c
 		if err != nil {
 			return err
 		}
+		var prev string
+		if err := tx.QueryRowContext(ctx, `SELECT serial FROM certificates WHERE account_id = ? ORDER BY issued_at DESC, not_before DESC LIMIT 1`, accountID).Scan(&prev); err != nil && err != sql.ErrNoRows {
+			return err
+		}
 		namesJSON, _ := json.Marshal(names)
 		serial := SerialString(cert.SerialNumber)
-		if _, err := tx.ExecContext(ctx, `INSERT INTO certificates (serial, grant_id, account_id, names, not_before, not_after, der) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			serial, g.ID, accountID, string(namesJSON), unix(cert.NotBefore), unix(cert.NotAfter), cert.Raw); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO certificates (serial, grant_id, account_id, names, not_before, not_after, der, order_id, order_created_at, issued_at, renewal_of, source_ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			serial, g.ID, accountID, string(namesJSON), unix(cert.NotBefore), unix(cert.NotAfter), cert.Raw,
+			order.ID, unix(order.CreatedAt), unix(s.clock.Now()), prev, client.IP, client.UserAgent); err != nil {
 			return err
 		}
 		if err := record(tx, serial); err != nil {

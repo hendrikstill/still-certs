@@ -38,6 +38,8 @@ func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log) 
 	a.handle("POST /api/v1/grants/{id}/revoke", a.revokeGrant)
 	a.handle("POST /api/v1/grants/{id}/eab-tokens", a.createEABToken)
 	a.handle("GET /api/v1/grants/{id}/certificates", a.listCertificates)
+	a.handle("GET /api/v1/grants/{id}/accounts", a.listMachines)
+	a.handle("GET /api/v1/accounts/{id}", a.getMachine)
 	a.handle("GET /api/v1/certificates/{serial}", a.getCertificate)
 	a.mux.HandleFunc("GET /api/v1/certificates/{serial}/download", a.downloadCertificate)
 	a.handle("POST /api/v1/certificates/{serial}/revoke", a.revokeCertificate)
@@ -201,6 +203,16 @@ func (a *API) createEABToken(r *http.Request, p identity.Principal) (int, any, e
 func (a *API) listCertificates(r *http.Request, p identity.Principal) (int, any, error) {
 	certs, err := a.gov.ListCertificates(r.Context(), p, r.PathValue("id"))
 	return http.StatusOK, certs, err
+}
+
+func (a *API) listMachines(r *http.Request, p identity.Principal) (int, any, error) {
+	ms, err := a.gov.ListMachines(r.Context(), p, r.PathValue("id"))
+	return http.StatusOK, ms, err
+}
+
+func (a *API) getMachine(r *http.Request, p identity.Principal) (int, any, error) {
+	m, err := a.gov.GetMachine(r.Context(), p, r.PathValue("id"))
+	return http.StatusOK, m, err
 }
 
 func (a *API) getCertificate(r *http.Request, p identity.Principal) (int, any, error) {

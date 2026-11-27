@@ -7,8 +7,10 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"time"
 
 	"github.com/hendrikstill/still-certs/internal/ca"
 	"github.com/hendrikstill/still-certs/internal/identity"
@@ -29,6 +31,48 @@ type CertificateDetail struct {
 	IssuerURLs         []string `json:"issuerUrls"`
 	Team               string   `json:"team"`
 	Profile            string   `json:"profile"`
+	Issuance           Issuance `json:"issuance"`
+}
+
+// Issuance records when, how and from where a Certificate was requested.
+type Issuance struct {
+	AccountID      string    `json:"accountId"`
+	OrderID        string    `json:"orderId"`
+	OrderCreatedAt time.Time `json:"orderCreatedAt"`
+	IssuedAt       time.Time `json:"issuedAt"`
+	RenewalOf      string    `json:"renewalOf,omitempty"`
+	ReplacedBy     string    `json:"replacedBy,omitempty"`
+	SourceIP       string    `json:"sourceIp"`
+	UserAgent      string    `json:"userAgent"`
+	AuthorizedBy   string    `json:"authorizedBy"` // the Approver of the Grant
+}
+
+// Order identifies the ACME order a Certificate is issued for.
+type Order struct {
+	ID        string
+	CreatedAt time.Time
+}
+
+// Client is the network origin of an ACME request.
+type Client struct {
+	IP        string
+	UserAgent string
+}
+
+func (s *Service) issuance(ctx context.Context, c Certificate, g Grant) (Issuance, error) {
+	is := Issuance{AccountID: c.AccountID, AuthorizedBy: g.DecidedBy}
+	var orderAt, issuedAt int64
+	err := s.db.QueryRowContext(ctx, `SELECT order_id, order_created_at, issued_at, renewal_of, source_ip, user_agent FROM certificates WHERE serial = ?`, c.Serial).
+		Scan(&is.OrderID, &orderAt, &issuedAt, &is.RenewalOf, &is.SourceIP, &is.UserAgent)
+	if err != nil {
+		return is, err
+	}
+	is.OrderCreatedAt, is.IssuedAt = time.Unix(0, orderAt).UTC(), time.Unix(0, issuedAt).UTC()
+	err = s.db.QueryRowContext(ctx, `SELECT serial FROM certificates WHERE renewal_of = ? LIMIT 1`, c.Serial).Scan(&is.ReplacedBy)
+	if err == sql.ErrNoRows {
+		err = nil
+	}
+	return is, err
 }
 
 // readCert loads a Certificate and its Grant if the principal may read the Grant's Team.
@@ -56,6 +100,10 @@ func (s *Service) GetCertificate(ctx context.Context, p identity.Principal, seri
 	if err != nil {
 		return CertificateDetail{}, err
 	}
+	is, err := s.issuance(ctx, c, g)
+	if err != nil {
+		return CertificateDetail{}, err
+	}
 	sum := sha256.Sum256(x.Raw)
 	status := "valid"
 	switch {
@@ -69,7 +117,7 @@ func (s *Service) GetCertificate(ctx context.Context, p identity.Principal, seri
 		KeyAlgorithm: keyAlgorithm(x.PublicKey), SignatureAlgorithm: x.SignatureAlgorithm.String(),
 		KeyUsages: keyUsages(x.KeyUsage), ExtKeyUsages: extKeyUsages(x.ExtKeyUsage),
 		SHA256: hex.EncodeToString(sum[:]), CRLURLs: x.CRLDistributionPoints, IssuerURLs: x.IssuingCertificateURL,
-		Team: g.Team, Profile: g.Profile,
+		Team: g.Team, Profile: g.Profile, Issuance: is,
 	}, nil
 }
 

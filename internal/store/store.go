@@ -119,6 +119,20 @@ var migrations = []string{
 	 ALTER TABLE grants ADD COLUMN organization TEXT NOT NULL DEFAULT '';
 	 ALTER TABLE grants ADD COLUMN contacts TEXT NOT NULL DEFAULT '[]';
 	 ALTER TABLE grants ADD COLUMN tickets TEXT NOT NULL DEFAULT '[]';`,
+	`ALTER TABLE eab_tokens ADD COLUMN created_by TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE eab_tokens ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE acme_accounts ADD COLUMN eab_key_id TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE acme_accounts ADD COLUMN contact TEXT NOT NULL DEFAULT '[]';
+	 ALTER TABLE acme_accounts ADD COLUMN last_seen_at INTEGER;
+	 ALTER TABLE acme_accounts ADD COLUMN last_ip TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE acme_accounts ADD COLUMN user_agent TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE acme_orders ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE certificates ADD COLUMN order_id TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE certificates ADD COLUMN order_created_at INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE certificates ADD COLUMN issued_at INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE certificates ADD COLUMN renewal_of TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE certificates ADD COLUMN source_ip TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE certificates ADD COLUMN user_agent TEXT NOT NULL DEFAULT '';`,
 }
 
 func migrate(db *sql.DB) error {
