@@ -626,7 +626,7 @@ function grantDrawer(id) {
       ${g.decidedBy || g.decided ? `<dt>Decided</dt><dd>${esc(g.decidedBy || "-")}${g.decided ? `, ${ago(g.decided)} <span class="faint">(${fmtT(g.decided)})</span>` : ""}</dd>` : ""}${g.comment ? `<dt>Comment</dt><dd>${esc(g.comment)}</dd>` : ""}
       ${g.revoked ? `<dt>Revoked</dt><dd>${ago(g.revoked)} <span class="faint">(${fmtT(g.revoked)})</span></dd>` : ""}
       ${g.expires ? `<dt>Valid until</dt><dd>${fmt(g.expires)} <span class="faint">(${daysLeft(g.expires) >= 0 ? daysLeft(g.expires) + " days" : "expired"})</span></dd>` : ""}</dl>
-    ${g.names.some(n => n.startsWith("*.")) ? `<div class="note">${ic("alert")}<span>Wildcard request. Covers every name one level below the Zone.</span></div>` : ""}
+    ${hasWild(g) ? `<div class="note">${ic("alert")}<span>Wildcard request. Covers every name one level below the Zone.</span></div>` : ""}
     ${me().approver && g.status === "pending" && g.by === me().sub ? `<div class="note">${ic("alert")}<span>You requested this Grant. Another IT-Security member must decide.</span></div>` : ""}
     <div class="section-t">Machines (${accs.length})</div>
     ${accs.map(a => `<div class="list-row" style="cursor:pointer" onclick="openDrawer('machine','${jsq(a.id)}')">${ic("server")}<div style="flex:1;min-width:0"><div>${esc(a.name)} ${a.label ? `<span class="mono faint">${esc(a.id)}</span>` : ""}</div><div class="faint" style="font-size:12px">${esc(a.client)} · ${esc(a.ip || "no address")} · last contact ${ago(a.lastSeen)}</div></div>${accStatus(a)}</div>`).join("") || `<div class="faint">No machines enrolled yet.</div>`}
@@ -764,10 +764,11 @@ function teamDrawer(id) {
 const NO_GROUP = "No member group mapped. Nobody can act for this Team until one is set.";
 const teamBadges = (t) => (t.archived ? status("expired", "Archived") : status("valid", "Active")) + (t.orphaned ? " " + status("expiring", "Orphaned") : "");
 const redBtn = 'class="primary" style="background:var(--bad);border-color:var(--bad)"';
-const bulkList = (gs, extra) => `<div class="tbulk-list">${gs.map(g => `<div>${g.names.map(n => `<span class="chip ${n.startsWith("*.") ? "wild" : ""}">${esc(n)}</span>`).join(" ")}
+const isWild = (n) => n?.startsWith("*.") || false, hasWild = (g) => g.names.some(isWild);
+const bulkList = (gs, extra) => `<div class="tbulk-list">${gs.map(g => `<div>${g.names.map(n => `<span class="chip ${isWild(n) ? "wild" : ""}">${esc(n)}</span>`).join(" ")}
   <div class="faint" style="padding:2px 0 0;border:0">Team ${esc(teamName(g.team))} · ${esc(g.profile)}${extra ? " · " + extra(g) : ""}</div></div>`).join("")}</div>`;
 const MODALS = {
-  bulkApprove: () => { const gs = [...TQ.sel.values()], wild = gs.filter(g => g.names.some(n => n.startsWith("*."))).length;
+  bulkApprove: () => { const gs = [...TQ.sel.values()], wild = gs.filter(g => hasWild(g)).length;
     return head(`Approve ${gs.length} Grant request${gs.length === 1 ? "" : "s"}`, wild ? `<div style="font-size:13px;color:#7c3aed">${wild} with wildcard names</div>` : "") + `<div class="drawer-body">
     <p class="muted" style="margin:8px 0 0">Check every name. Each Grant is approved on its own and gets its own audit entry.</p>${bulkList(gs, g => `requested by ${esc(g.by)}`)}
     <label>Comment <span class="faint" style="font-weight:400">(required, shared by all, visible to the teams)</span></label><textarea id="mComment"></textarea>${errHtml()}</div>
@@ -915,10 +916,10 @@ function triageToggle(id) { if (TQ.sel.has(id)) TQ.sel.delete(id); else { const 
 function triageToggleAll() { if (TQ.items.every(g => TQ.sel.has(g.id))) TQ.sel.clear(); else TQ.items.forEach(g => TQ.sel.set(g.id, g)); render(); }
 function triageFlags(g) {
   const th = TQ.th, out = [], active = g.status === "approved", age = (t) => t ? Math.floor((+NOW - +t) / day) : 0;
-  if (active && g.names.some(n => n.startsWith("*."))) out.push(["wildcard", "Wildcard"]);
+  if (active && hasWild(g)) out.push(["wildcard", "Wildcard"]);
   if (active && g.expires && daysLeft(g.expires) <= th.endingDays) out.push(["ending", `Ends in ${daysLeft(g.expires)}d`]);
   if (active && !g.machines && age(g.approved) > th.unusedDays) out.push(["unused", "Never enrolled"]);
-  if (active && g.lastIssued && age(g.lastIssued) > th.idleDays) out.push(["idle", `Idle ${age(g.lastIssued)}d`]);
+  if (active && g.machines && age(g.lastIssued || g.approved) > th.idleDays) out.push(["idle", `Idle ${age(g.lastIssued || g.approved)}d`]);
   if (g.status === "pending" && age(g.created) > th.staleDays) out.push(["stale", `Waiting ${age(g.created)}d`]);
   return out.map(([k, l]) => `<span class="flag flag-${k}">${esc(l)}</span>`).join("");
 }
@@ -940,7 +941,7 @@ function triagePage() {
     <div class="trow head"><input type="checkbox" title="Select all shown" ${TQ.items.length && TQ.items.every(g => TQ.sel.has(g.id)) ? "checked" : ""} onclick="triageToggleAll()">
       <span>Names</span><span>Team</span><span>Profile</span><span>Signals</span><span>${decide ? "Requested" : "Valid until"}</span></div>
     ${TQ.items.map(g => `<div class="trow ${TQ.sel.has(g.id) ? "sel" : ""}" onclick="openDrawer('grant','${jsq(g.id)}')"><input type="checkbox" ${TQ.sel.has(g.id) ? "checked" : ""} onclick="event.stopPropagation();triageToggle('${jsq(g.id)}')">
-      <div style="min-width:0;overflow:hidden"><span class="chip ${g.names[0]?.startsWith("*.") ? "wild" : ""}">${esc(g.names[0])}</span>${g.names.length > 1 ? ` <span class="faint" style="font-size:12px">+${g.names.length - 1}</span>` : ""}</div>
+      <div style="min-width:0;overflow:hidden"><span class="chip ${isWild(g.names[0]) ? "wild" : ""}">${esc(g.names[0])}</span>${g.names.length > 1 ? ` <span class="faint" style="font-size:12px">+${g.names.length - 1}</span>` : ""}</div>
       <span>${esc(teamName(g.team))}</span><span class="muted">${esc(g.profile)}</span><div>${triageFlags(g) || status(g.status, g.status === "approved" ? "Active" : null)}</div>
       <span class="muted" style="white-space:nowrap">${g.status === "pending" ? `${esc(g.by)}, ${ago(g.created)}` : fmt(g.expires)}</span></div>`).join("")}
     ${TQ.next ? `<div style="padding:12px;text-align:center"><button ${TQ.loading ? "disabled" : ""} onclick="triageLoad(false)">Show 100 more</button></div>` : ""}

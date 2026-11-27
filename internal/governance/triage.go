@@ -2,6 +2,7 @@ package governance
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -47,9 +48,10 @@ func (s *Service) queueCond(queue string) (string, []any, bool) {
 	case "wildcard":
 		return "(" + active + ` AND names LIKE '%"*.%')`, []any{unix(now)}, true
 	case "unused":
-		return "(" + active + " AND approved_at <= ? AND NOT EXISTS (SELECT 1 FROM acme_accounts a WHERE a.grant_id = grants.id))", []any{unix(now), days(-t.UnusedDays)}, true
+		return "(" + active + " AND approved_at <= ? AND " + grantMachinesSQL + " = 0)", []any{unix(now), days(-t.UnusedDays)}, true
 	case "idle":
-		return "(" + active + " AND (SELECT MAX(c.not_before) FROM certificates c WHERE c.grant_id = grants.id) <= ?)", []any{unix(now), days(-t.IdleDays)}, true
+		// Enrolled but silent; a Grant that never issued has been idle since its approval.
+		return "(" + active + " AND " + grantMachinesSQL + " > 0 AND COALESCE(" + grantLastIssuedSQL + ", approved_at) <= ?)", []any{unix(now), days(-t.IdleDays)}, true
 	case "active":
 		return active, []any{unix(now)}, true
 	case "all":
@@ -65,7 +67,8 @@ func (w *where) addSearch(q string) {
 		return
 	}
 	like := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(q) + "%"
-	w.add(`(names LIKE ? ESCAPE '\' OR team LIKE ? ESCAPE '\' OR tickets LIKE ? ESCAPE '\')`, like, like, like)
+	w.add(`(names LIKE ? ESCAPE '\' OR team LIKE ? ESCAPE '\' OR tickets LIKE ? ESCAPE '\'
+		OR EXISTS (SELECT 1 FROM teams t WHERE t.id = grants.team AND t.display_name LIKE ? ESCAPE '\'))`, like, like, like, like)
 }
 
 // GrantQueues are the sizes of the Triage queues with the thresholds that define them.
@@ -120,6 +123,9 @@ type BulkResult struct {
 // BulkGrants applies the action to every Grant that allows it, each in its own transaction with its
 // own audit event, and reports per Grant whether it succeeded.
 func (s *Service) BulkGrants(ctx context.Context, p identity.Principal, b BulkAction) ([]BulkResult, error) {
+	if !p.Approver {
+		return nil, errf(KindForbidden, "only IT-Security may decide on Grants in bulk")
+	}
 	var apply func(id string) error
 	d := Decision{Comment: strings.TrimSpace(b.Comment)}
 	switch b.Action {
@@ -145,6 +151,7 @@ func (s *Service) BulkGrants(ctx context.Context, p identity.Principal, b BulkAc
 		if err := apply(id); err != nil {
 			r.OK, r.Error = false, err.Error()
 			if KindOf(err) == 0 {
+				slog.Error("bulk grant action", "action", b.Action, "grant", id, "err", err)
 				r.Error = "internal error"
 			}
 		}

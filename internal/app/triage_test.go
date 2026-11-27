@@ -19,6 +19,8 @@ func TestApproverTriagesGrantsInQueues(t *testing.T) {
 	idle := e.approve(e.requestGrant("shop", "web", "www.shop.corp").ID)
 	e.issue("shop", idle.ID)
 	wildcard := e.approve(e.requestGrant("shop", "wild", "*.img.shop.corp").ID)
+	silent := e.approve(e.requestGrant("shop", "web", "api.shop.corp").ID)
+	e.enroll("shop", silent.ID)
 	stale := e.requestGrant("shop", "web", "old.shop.corp")
 	e.clock.Advance(100 * day)
 	ending := e.approve(e.requestGrant("shop", "short", "promo.shop.corp").ID)
@@ -51,11 +53,12 @@ func TestApproverTriagesGrantsInQueues(t *testing.T) {
 		{"queue=ending", sorted(ending)},
 		{"queue=wildcard", sorted(wildcard)},
 		{"queue=unused", sorted(wildcard)},
-		{"queue=idle", sorted(idle)},
-		{"queue=active", sorted(idle, wildcard, ending)},
-		{"queue=all", sorted(idle, wildcard, stale, ending, fresh)},
+		{"queue=idle", sorted(idle, silent)},
+		{"queue=active", sorted(idle, wildcard, silent, ending)},
+		{"queue=all", sorted(idle, wildcard, silent, stale, ending, fresh)},
 		{"queue=all&q=WWW.shop", sorted(idle)},
 		{"queue=pending&q=new", sorted(fresh)},
+		{"queue=pending&q=team%20SH", sorted(stale, fresh)},
 	} {
 		if got := ids(e.approver(), c.query); !slices.Equal(got, c.want) {
 			t.Errorf("%s: got %v, want %v", c.query, got, c.want)
@@ -70,9 +73,9 @@ func TestApproverTriagesGrantsInQueues(t *testing.T) {
 	}
 	e.list(e.approver(), "/api/v1/grants?queue=active", &signals)
 	for _, g := range signals {
-		used := g.ID == idle.ID
-		if (g.Machines == 1) != used || (g.LastIssuedAt != nil) != used {
-			t.Errorf("grant %s has %d machines, last issued %v; want usage only on %s", g.ID, g.Machines, g.LastIssuedAt, idle.ID)
+		enrolled, issued := g.ID == idle.ID || g.ID == silent.ID, g.ID == idle.ID
+		if (g.Machines == 1) != enrolled || (g.LastIssuedAt != nil) != issued {
+			t.Errorf("grant %s has %d machines, last issued %v; want machines on %s and %s, issuance only on %s", g.ID, g.Machines, g.LastIssuedAt, idle.ID, silent.ID, idle.ID)
 		}
 	}
 
@@ -81,7 +84,7 @@ func TestApproverTriagesGrantsInQueues(t *testing.T) {
 		Thresholds map[string]int `json:"thresholds"`
 	}
 	e.call(e.approver(), "GET", "/api/v1/grants/queues", nil, http.StatusOK, &queues)
-	want := map[string]int{"pending": 2, "stale": 1, "ending": 1, "wildcard": 1, "unused": 1, "idle": 1, "active": 3, "all": 5}
+	want := map[string]int{"pending": 2, "stale": 1, "ending": 1, "wildcard": 1, "unused": 1, "idle": 2, "active": 4, "all": 6}
 	for k, n := range want {
 		if queues.Counts[k] != n {
 			t.Errorf("queue counts %v, want %v", queues.Counts, want)
@@ -135,9 +138,8 @@ func TestApproverDecidesGrantsInBulk(t *testing.T) {
 		t.Errorf("activity of b %+v, want its own grant.approved with the shared comment", activity)
 	}
 
-	got = bulk(e.member("shop"), map[string]any{"action": "revoke", "ids": []string{a.ID}, "comment": "cleanup"}, http.StatusOK)
-	if len(got) != 1 || got[0].OK {
-		t.Errorf("team member bulk revoke %+v, want refused", got)
+	for _, token := range []string{e.member("shop"), e.teamAdmin("shop")} {
+		e.call(token, "POST", "/api/v1/grants/bulk", map[string]any{"action": "revoke", "ids": []string{a.ID}, "comment": "cleanup"}, http.StatusForbidden, nil)
 	}
 	got = bulk(e.approver(), map[string]any{"action": "revoke", "ids": []string{a.ID, b.ID}, "comment": "cleanup"}, http.StatusOK)
 	var g grant

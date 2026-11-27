@@ -399,9 +399,14 @@ func commonName(requested string, names []string) (string, error) {
 	return cn, nil
 }
 
+// Correlated subqueries on the grants table: the Grant's active Machines and its last issuance.
+const (
+	grantMachinesSQL   = `(SELECT COUNT(*) FROM acme_accounts a WHERE a.grant_id = grants.id AND a.status != '` + AccountDeactivated + `')`
+	grantLastIssuedSQL = `(SELECT MAX(c.not_before) FROM certificates c WHERE c.grant_id = grants.id)`
+)
+
 const grantColumns = `id, team, names, profile, status, requested_by, decided_by, comment, created_at, approved_at, expires_at, common_name, organization, contacts, tickets, justification, decided_at, revoked_at,
-	(SELECT COUNT(*) FROM acme_accounts a WHERE a.grant_id = grants.id AND a.status != '` + AccountDeactivated + `'),
-	(SELECT MAX(c.not_before) FROM certificates c WHERE c.grant_id = grants.id)`
+	` + grantMachinesSQL + `, ` + grantLastIssuedSQL
 
 func (s *Service) scanGrant(row scanner) (Grant, error) {
 	var g Grant
