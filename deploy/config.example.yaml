@@ -34,7 +34,7 @@ tickets:
   keyPattern: "^[A-Z][A-Z0-9_]+-[0-9]+$"
   required: false
 
-# E-mail notifications. Without smtp.host, no e-mail is sent.
+# Notifications. Without smtp.host, no e-mail is sent.
 notifications:
   smtp:
     host: "smtp.example.corp"
@@ -42,3 +42,11 @@ notifications:
     from: "still-certs@example.corp"
     # username: "still-certs"
     # password: "..."
+  # Global webhooks receive the events of all Teams (e.g. a SIEM). Requests are signed:
+  # X-Still-Certs-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>
+  # Teams configure their own webhook in the console.
+  # webhooks:
+  #   - name: "siem"
+  #     url: "https://siem.example.corp/still-certs"
+  #     secret: "..."
+  #     categories: [security, failures]   # of decisions, security, warnings, failures

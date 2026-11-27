@@ -184,6 +184,17 @@ var migrations = []string{
 	// dedupe_key limits repeated notices, e.g. one failed-issuance notice per Machine per day.
 	`ALTER TABLE deliveries ADD COLUMN dedupe_key TEXT NOT NULL DEFAULT '';
 	 CREATE INDEX deliveries_dedupe ON deliveries (dedupe_key, created_at) WHERE dedupe_key != '';`,
+	// One webhook per Team. Secrets are sealed; the previous one keeps signing until previous_expires_at.
+	`CREATE TABLE team_webhooks (
+		team TEXT PRIMARY KEY REFERENCES teams(id),
+		url TEXT NOT NULL,
+		categories TEXT NOT NULL,
+		secret BLOB NOT NULL,
+		previous_secret BLOB,
+		previous_expires_at INTEGER,
+		created_at INTEGER NOT NULL,
+		rotated_at INTEGER
+	 );`,
 }
 
 func migrate(db *sql.DB) error {

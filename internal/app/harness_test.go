@@ -125,6 +125,7 @@ type env struct {
 	stop   func()
 	teams  map[string]bool
 	mail   *fakeMailer
+	hooks  *hookReceiver
 }
 
 type envOption func(*app.Config)
@@ -157,7 +158,7 @@ func newEnv(t *testing.T, opts ...envOption) *env {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	e := &env{t: t, clock: clock, oidc: oidc, dbPath: cfg.DatabasePath, cfg: cfg, teams: map[string]bool{}, mail: &fakeMailer{}}
+	e := &env{t: t, clock: clock, oidc: oidc, dbPath: cfg.DatabasePath, cfg: cfg, teams: map[string]bool{}, mail: &fakeMailer{}, hooks: newHookReceiver(t)}
 	e.start()
 	t.Cleanup(func() { e.stop() })
 	return e
@@ -169,7 +170,7 @@ func (e *env) start() {
 	srv := httptest.NewUnstartedServer(nil)
 	e.url = "http://" + srv.Listener.Addr().String()
 	e.cfg.ExternalURL = e.url
-	a, err := app.New(e.t.Context(), e.cfg, app.WithClock(e.clock), app.WithMailer(e.mail))
+	a, err := app.New(e.t.Context(), e.cfg, app.WithClock(e.clock), app.WithMailer(e.mail), app.WithHTTPClient(e.hooks.srv.Client()))
 	if err != nil {
 		e.t.Fatal(err)
 	}

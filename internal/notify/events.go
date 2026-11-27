@@ -120,7 +120,12 @@ func (n *Notifier) route(ctx context.Context, tx store.DBTX, ev audit.Event) ([]
 	if ev.Action == "grant.approved" && g.ExpiresAt != nil {
 		m.Fields = append(m.Fields, [2]string{"Valid until", g.ExpiresAt.Format("2 Jan 2006")})
 	}
-	return n.mailAll(g.Addresses, g.ID, m)
+	mails, err := n.mailAll(g.Addresses, g.ID, m)
+	if err != nil {
+		return nil, err
+	}
+	hooks, err := n.webhooks(ctx, tx, ev, g, m)
+	return append(mails, hooks...), err
 }
 
 // compose writes the message for an event about a Grant, its Machines or Certificates.

@@ -204,6 +204,8 @@ type TeamView struct {
 	Orphaned                     bool                         `json:"orphaned"`
 	LastMemberSeenAt             *time.Time                   `json:"lastMemberSeenAt,omitempty"`
 	MembersSeen                  []MemberSeen                 `json:"membersSeen,omitempty"`
+	// Webhook is only shown on a single Team; its secret never is.
+	Webhook *TeamWebhook `json:"webhook,omitempty"`
 }
 
 func (s *Service) recordSignIn(ctx context.Context, subject string, teams []string) error {
@@ -269,6 +271,11 @@ func (s *Service) GetTeam(ctx context.Context, p identity.Principal, id string) 
 		return TeamView{}, errf(KindNotFound, "team %q not found", id)
 	}
 	if err != nil {
+		return v, err
+	}
+	if w, err := loadTeamWebhook(ctx, s.db, id); err == nil {
+		v.Webhook = &w
+	} else if err != sql.ErrNoRows {
 		return v, err
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT subject, last_seen_at FROM team_members_seen WHERE team = ? ORDER BY last_seen_at DESC, subject`, id)

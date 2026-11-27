@@ -34,6 +34,9 @@ func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log) 
 	a.handle("GET /api/v1/teams/{id}", a.getTeam)
 	a.handle("PUT /api/v1/teams/{id}", a.updateTeam)
 	a.handle("PUT /api/v1/teams/{id}/notification-addresses", a.setTeamAddresses)
+	a.handle("PUT /api/v1/teams/{id}/webhook", a.setTeamWebhook)
+	a.handle("POST /api/v1/teams/{id}/webhook/rotate", a.rotateTeamWebhook)
+	a.handle("DELETE /api/v1/teams/{id}/webhook", a.removeTeamWebhook)
 	a.handle("POST /api/v1/teams/{id}/archive", a.archiveTeam)
 	a.handle("POST /api/v1/zones", a.assignZone)
 	a.handle("GET /api/v1/zones", a.listZones)
@@ -199,6 +202,30 @@ func (a *API) setTeamAddresses(r *http.Request, p identity.Principal) (int, any,
 	}
 	t, err := a.gov.SetDefaultNotificationAddresses(r.Context(), p, r.PathValue("id"), body.Addresses)
 	return http.StatusOK, t, err
+}
+
+func (a *API) setTeamWebhook(r *http.Request, p identity.Principal) (int, any, error) {
+	var body struct {
+		URL        string   `json:"url"`
+		Categories []string `json:"categories"`
+	}
+	if err := decode(r, &body); err != nil {
+		return 0, nil, err
+	}
+	w, err := a.gov.SetTeamWebhook(r.Context(), p, r.PathValue("id"), body.URL, body.Categories)
+	return http.StatusOK, w, err
+}
+
+func (a *API) rotateTeamWebhook(r *http.Request, p identity.Principal) (int, any, error) {
+	w, err := a.gov.RotateTeamWebhookSecret(r.Context(), p, r.PathValue("id"))
+	return http.StatusOK, w, err
+}
+
+func (a *API) removeTeamWebhook(r *http.Request, p identity.Principal) (int, any, error) {
+	if err := a.gov.RemoveTeamWebhook(r.Context(), p, r.PathValue("id")); err != nil {
+		return 0, nil, err
+	}
+	return a.getTeam(r, p)
 }
 
 func (a *API) archiveTeam(r *http.Request, p identity.Principal) (int, any, error) {

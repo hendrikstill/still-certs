@@ -8,7 +8,9 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +38,9 @@ type Config struct {
 	// BaseURL is the external URL of still-certs, for deep links into the UI.
 	BaseURL      string
 	PollInterval time.Duration
+	Webhooks     []WebhookConfig
+	// HTTPClient sends webhooks; the default has a 10s timeout.
+	HTTPClient *http.Client
 }
 
 type Notifier struct {
@@ -43,18 +48,22 @@ type Notifier struct {
 	audit  *audit.Log
 	clock  clock.Clock
 	mailer Mailer
+	teams  TeamWebhooks
 	cfg    Config
 	stop   context.CancelFunc
 	wg     sync.WaitGroup
 }
 
 // New returns a Notifier; a nil mailer disables e-mail.
-func New(db *sql.DB, log *audit.Log, c clock.Clock, mailer Mailer, cfg Config) *Notifier {
+func New(db *sql.DB, log *audit.Log, c clock.Clock, mailer Mailer, teams TeamWebhooks, cfg Config) *Notifier {
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 2 * time.Second
 	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{Timeout: webhookTimeout}
+	}
 	cfg.BaseURL = strings.TrimSuffix(cfg.BaseURL, "/")
-	return &Notifier{db: db, audit: log, clock: c, mailer: mailer, cfg: cfg}
+	return &Notifier{db: db, audit: log, clock: c, mailer: mailer, teams: teams, cfg: cfg}
 }
 
 // Start runs the delivery loop until Close.
@@ -170,15 +179,17 @@ func (n *Notifier) deliver(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if err := n.record(ctx, d, n.send(d)); err != nil {
+		if err := n.record(ctx, d, n.send(ctx, d)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (n *Notifier) send(d due) error {
+func (n *Notifier) send(ctx context.Context, d due) error {
 	switch d.channel {
+	case channelWebhook:
+		return n.post(ctx, d.id, d.recipient, []byte(d.payload))
 	case channelEmail:
 		var m Mail
 		if err := json.Unmarshal([]byte(d.payload), &m); err != nil {
@@ -200,7 +211,7 @@ func (n *Notifier) record(ctx context.Context, d due, sendErr error) error {
 		_, err := n.db.ExecContext(ctx, `UPDATE deliveries SET status = ?, attempts = ?, last_error = '', sent_at = ? WHERE id = ?`, statusSent, attempts, now.UnixNano(), d.id)
 		return err
 	}
-	if now.Sub(time.Unix(0, d.created)) < GiveUp {
+	if now.Sub(time.Unix(0, d.created)) < GiveUp && !errors.Is(sendErr, errPermanent) {
 		_, err := n.db.ExecContext(ctx, `UPDATE deliveries SET attempts = ?, last_error = ?, next_attempt_at = ? WHERE id = ?`,
 			attempts, sendErr.Error(), now.Add(backoff(attempts)).UnixNano(), d.id)
 		return err

@@ -52,7 +52,11 @@ type NotificationConfig struct {
 	SMTP notify.SMTPConfig `yaml:"smtp"`
 	// PollInterval is how often new events and due deliveries are picked up (default 2s).
 	PollInterval time.Duration `yaml:"pollInterval"`
+	// Webhooks receive the events of all Teams in their categories, signed with their secret.
+	Webhooks []WebhookConfig `yaml:"webhooks"`
 }
+
+type WebhookConfig = notify.WebhookConfig
 
 type TicketConfig = policy.TicketSystem
 
@@ -112,14 +116,18 @@ func WithClock(c clock.Clock) Option { return func(a *App) { a.clock = c } }
 // WithMailer replaces the SMTP mailer, e.g. with a recording fake.
 func WithMailer(m notify.Mailer) Option { return func(a *App) { a.mailer = m } }
 
+// WithHTTPClient sets the client that delivers webhooks.
+func WithHTTPClient(c *http.Client) Option { return func(a *App) { a.httpClient = c } }
+
 type App struct {
-	clock    clock.Clock
-	mailer   notify.Mailer
-	notifier *notify.Notifier
-	db       *sql.DB
-	ca       *ca.CA
-	gov      *governance.Service
-	handler  http.Handler
+	clock      clock.Clock
+	mailer     notify.Mailer
+	httpClient *http.Client
+	notifier   *notify.Notifier
+	db         *sql.DB
+	ca         *ca.CA
+	gov        *governance.Service
+	handler    http.Handler
 }
 
 func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
@@ -162,7 +170,8 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if a.mailer == nil {
 		slog.Warn("notifications: smtp.host is not set, e-mail is disabled")
 	}
-	a.notifier = notify.New(a.db, log, a.clock, a.mailer, notify.Config{BaseURL: base, PollInterval: cfg.Notifications.PollInterval})
+	a.notifier = notify.New(a.db, log, a.clock, a.mailer, a.gov, notify.Config{BaseURL: base, PollInterval: cfg.Notifications.PollInterval,
+		Webhooks: cfg.Notifications.Webhooks, HTTPClient: a.httpClient})
 	a.notifier.Start()
 
 	mux := http.NewServeMux()
