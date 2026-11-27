@@ -5,6 +5,7 @@ import (
 	"crypto/rsa"
 	"errors"
 	"net/http"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -121,5 +122,73 @@ func TestKeyRolloverToAnotherAccountsKeyConflicts(t *testing.T) {
 	var ae *acme.Error
 	if !errors.As(err, &ae) || ae.StatusCode != http.StatusConflict {
 		t.Errorf("rollover to an existing account's key: %v, want 409", err)
+	}
+}
+
+func TestUnusedEABTokensCanBeListedAndRevoked(t *testing.T) {
+	e := newEnv(t)
+	g := e.approvedGrant("shop", "shop.corp", "www.shop.corp")
+	lost, used, other := e.eab("shop", g.ID), e.eab("shop", g.ID), e.eab("shop", g.ID)
+	if _, err := e.acmeClient().Register(t.Context(), eabAccount(t, used), nil); err != nil {
+		t.Fatal(err)
+	}
+	type outstanding struct {
+		KeyID     string    `json:"keyId"`
+		CreatedBy string    `json:"createdBy"`
+		CreatedAt time.Time `json:"createdAt"`
+		ExpiresAt time.Time `json:"expiresAt"`
+		HMACKey   string    `json:"hmacKey"`
+	}
+	tokens := "/api/v1/grants/" + g.ID + "/eab-tokens"
+	var open []outstanding
+	e.list(e.member("shop"), tokens, &open)
+	if len(open) != 2 || open[0].KeyID != other.KeyID || open[1].KeyID != lost.KeyID {
+		t.Fatalf("outstanding tokens = %+v, want %s and %s", open, other.KeyID, lost.KeyID)
+	}
+	if open[0].CreatedBy != "alice-shop" || open[0].CreatedAt.IsZero() || open[0].HMACKey != "" {
+		t.Errorf("token = %+v, want creator and time but no HMAC key", open[0])
+	}
+	e.call(e.member("other"), "GET", tokens, nil, http.StatusNotFound, nil)
+
+	revoke := func(keyID string) string { return tokens + "/" + keyID + "/revoke" }
+	body := map[string]string{"comment": "lost in a ticket"}
+	e.call(e.member("other"), "POST", revoke(lost.KeyID), body, http.StatusNotFound, nil)
+	e.call(e.auditor(), "POST", revoke(lost.KeyID), body, http.StatusForbidden, nil)
+	e.call(e.member("shop"), "POST", revoke("eab_unknown"), body, http.StatusNotFound, nil)
+	e.call(e.member("shop"), "POST", revoke(used.KeyID), body, http.StatusConflict, nil)
+	e.call(e.member("shop"), "POST", revoke(lost.KeyID), body, http.StatusNoContent, nil)
+	e.call(e.member("shop"), "POST", revoke(lost.KeyID), body, http.StatusConflict, nil)
+	e.call(e.teamAdmin("shop"), "POST", revoke(other.KeyID), body, http.StatusNoContent, nil)
+
+	if _, err := e.acmeClient().Register(t.Context(), eabAccount(t, lost), nil); err == nil {
+		t.Error("revoked EAB token was accepted")
+	}
+	e.list(e.member("shop"), tokens, &open)
+	if len(open) != 0 {
+		t.Errorf("outstanding after revocation = %+v", open)
+	}
+
+	expiring := e.eab("shop", g.ID)
+	e.clock.Advance(25 * time.Hour)
+	e.list(e.member("shop"), tokens, &open)
+	if len(open) != 0 {
+		t.Errorf("expired token %s still outstanding: %+v", expiring.KeyID, open)
+	}
+
+	var events []struct {
+		Actor   string         `json:"actor"`
+		Action  string         `json:"action"`
+		Details map[string]any `json:"details"`
+	}
+	e.list(e.member("shop"), "/api/v1/grants/"+g.ID+"/activity", &events)
+	i := slices.IndexFunc(events, func(ev struct {
+		Actor   string         `json:"actor"`
+		Action  string         `json:"action"`
+		Details map[string]any `json:"details"`
+	}) bool {
+		return ev.Action == "eab_token.revoked" && ev.Details["keyId"] == lost.KeyID
+	})
+	if i < 0 || events[i].Actor != "user:alice-shop" || events[i].Details["comment"] != "lost in a ticket" {
+		t.Errorf("no revocation of %s by alice-shop in %+v", lost.KeyID, events)
 	}
 }

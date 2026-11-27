@@ -160,6 +160,7 @@ var migrations = []string{
 		revoked_at = (SELECT CAST(strftime('%s', time) AS INTEGER) * 1000000000 FROM audit_events
 			WHERE subject = 'grant:' || grants.id AND action = 'grant.revoked' ORDER BY seq DESC LIMIT 1);
 	 ALTER TABLE acme_accounts ADD COLUMN label TEXT NOT NULL DEFAULT '';`,
+	`ALTER TABLE eab_tokens ADD COLUMN revoked_at INTEGER;`,
 }
 
 func migrate(db *sql.DB) error {

@@ -290,19 +290,22 @@ const accStatus = (a) => a.status === "valid" ? status("valid", "Active") : stat
 const chips = (names) => `<div class="names">${names.map(n => `<span class="chip">${esc(n)}</span>`).join("")}</div>`;
 const canDecide = (g) => me().approver && g.status === "pending" && g.by !== me().sub;
 const canEnroll = (g) => g.status === "approved" && me().teams.includes(g.team);
+const canRevokeEAB = (g) => me().approver || me().teams.includes(g.team) || me().adminTeams.includes(g.team);
 const canRevokeCert = (c, team) => !c.revoked && (me().approver || me().teams.includes(team));
 const machineName = (id) => { const a = S.accounts.find(x => x.id === id); return a ? a.name : id; };
 const who = (actor) => { const i = actor.indexOf(":"), k = actor.slice(0, i), id = actor.slice(i + 1); return k === "user" ? esc(id) : k === "acme-account" ? `Machine <span class="mono">${esc(machineName(id))}</span>` : esc(actor); };
 const ACTIONS = { "grant.requested": "requested Grant", "grant.approved": "approved Grant", "grant.rejected": "rejected Grant", "grant.revoked": "revoked Grant",
   "certificate.issued": "issued certificate", "certificate.revoked": "revoked certificate", "acme_account.registered": "registered Machine",
   "acme_account.deactivated": "deactivated Machine", "acme_account.labelled": "labelled Machine", "acme_account.key_changed": "rolled over the Machine's account key",
-  "eab_token.created": "created EAB Token", "zone.assigned": "assigned Zone", "profile.created": "created Profile",
+  "eab_token.created": "created EAB Token", "eab_token.revoked": "revoked EAB Token", "zone.assigned": "assigned Zone", "profile.created": "created Profile",
   "team.registered": "registered Team", "team.archived": "archived Team", "team.default_addresses_changed": "changed Default Notification Addresses of Team", "team.updated": "changed Team" };
 const CRL_REASONS = ["unspecified", "keyCompromise", "cACompromise", "affiliationChanged", "superseded", "cessationOfOperation", "certificateHold", "", "removeFromCRL", "privilegeWithdrawn", "aACompromise"];
 function evDetails(e) {
   const d = e.details || {}, out = [];
   if (d.accountId && e.action.startsWith("acme_account.")) out.push(`Machine ${machineName(d.accountId)}`);
   if (d.label !== undefined && e.action === "acme_account.labelled") out.push(d.label ? `label "${d.label}"` : "label removed");
+  if (d.keyId && e.action.startsWith("eab_token.")) out.push(`Key ID ${d.keyId}`);
+  if (d.eabKeyId) out.push(`with EAB Key ID ${d.eabKeyId}`);
   if (Array.isArray(d.names)) out.push(d.names.join(", "));
   if (d.reason !== undefined && e.action === "certificate.revoked") { const r = typeof d.reason === "number" ? CRL_REASONS[d.reason] : d.reason; out.push(REASON_LABEL[r] || r); }
   if (d.cause) out.push(d.cause);
@@ -489,6 +492,9 @@ const A = {
     await post(`/machines/${encodeURIComponent(id)}/deactivate`, { revokeCertificates: withCerts, comment }); modal = null; await reload();
     toast(withCerts ? "Machine deactivated and its certificates revoked" : "Machine deactivated");
   }),
+  revokeEAB: (grantId, keyId, comment) => act(async () => {
+    await post(`/grants/${encodeURIComponent(grantId)}/eab-tokens/${encodeURIComponent(keyId)}/revoke`, { comment }); modal = null; await reload(); toast(`EAB Token ${keyId} revoked`);
+  }),
   registerTeam: (t) => act(async () => {
     if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(t.id.trim())) throw new Error("Team ID: 1 to 63 lowercase letters, digits or dashes, not starting with a dash.");
     if (t.adminGroup.trim() && t.adminGroup.trim() === t.memberGroup.trim()) throw new Error("The Team Admin group must differ from the member group.");
@@ -506,7 +512,7 @@ const A = {
     modal = null; await reload(); toast(`Team ${r.displayName || r.id} saved`);
   }),
   archiveTeam: (id) => act(async () => { await post(`/teams/${encodeURIComponent(id)}/archive`); modal = null; await reload(); toast(`Team ${teamName(id)} archived`); }),
-  enroll: (id) => act(async () => { const tok = await post(`/grants/${id}/eab-tokens`); eabTab = "certbot"; modal = { kind: "eab", arg: { id, tok } }; errMsg = ""; render(); }),
+  enroll: (id) => act(async () => { const tok = await post(`/grants/${id}/eab-tokens`); delete LZ["eab:" + id]; delete LZ["act:" + id]; eabTab = "certbot"; modal = { kind: "eab", arg: { id, tok } }; errMsg = ""; render(); }),
   assignZone: (name, team) => act(async () => {
     const z = await post("/zones", { name: name.trim().toLowerCase().replace(/\.$/, ""), team: team.trim() });
     zf = null; page = "zones"; drawer = null; await reload(); toast(`Zone ${z.name} assigned to Team ${z.team}`);
@@ -563,6 +569,16 @@ function activity(grantId, keep, withSubject) {
     || (L.error ? `<div class="msg err">${ic("alert")}<span>${esc(L.error)}</span></div>` : L.loading ? '<div class="faint">Loading activity</div>' : L.next ? '<div class="faint">No matching activity on this page.</div>' : '<div class="faint">No activity.</div>')}</div>${more}`;
 }
 
+// unusedEAB lists the Grant's EAB Tokens that could still enroll a machine, so a lost one can be revoked.
+function unusedEAB(g) {
+  if (g.status !== "approved") return "";
+  const L = lazy("eab:" + g.id, `/grants/${encodeURIComponent(g.id)}/eab-tokens`), toks = L.data?.items || [];
+  if (!toks.length && !L.error) return "";
+  return `<div class="section-t">Unused EAB Tokens (${toks.length})</div>` + (L.error ? `<div class="msg err">${ic("alert")}<span>${esc(L.error)}</span></div>` : "")
+    + toks.map(t => `<div class="list-row">${ic("key")}<div style="flex:1;min-width:0"><div class="mono">${esc(t.keyId)}</div><div class="faint" style="font-size:12px">created by ${esc(t.createdBy)}, ${ago(dt(t.createdAt))} · expires ${fmtT(dt(t.expiresAt))}</div></div>
+      ${canRevokeEAB(g) ? `<button class="danger" onclick="openModal('revokeEAB',{grantId:'${jsq(g.id)}',keyId:'${jsq(t.keyId)}'})">${ic("ban")}Revoke</button>` : ""}</div>`).join("");
+}
+
 function grantDrawer(id) {
   const g = grant(id);
   if (!g) return loadingDrawer(id, "This Grant does not exist or you may not see it.");
@@ -581,6 +597,7 @@ function grantDrawer(id) {
     ${me().approver && g.status === "pending" && g.by === me().sub ? `<div class="note">${ic("alert")}<span>You requested this Grant. Another IT-Security member must decide.</span></div>` : ""}
     <div class="section-t">Machines (${accs.length})</div>
     ${accs.map(a => `<div class="list-row" style="cursor:pointer" onclick="openDrawer('machine','${jsq(a.id)}')">${ic("server")}<div style="flex:1;min-width:0"><div>${esc(a.name)} ${a.label ? `<span class="mono faint">${esc(a.id)}</span>` : ""}</div><div class="faint" style="font-size:12px">${esc(a.client)} · ${esc(a.ip || "no address")} · last contact ${ago(a.lastSeen)}</div></div>${accStatus(a)}</div>`).join("") || `<div class="faint">No machines enrolled yet.</div>`}
+    ${unusedEAB(g)}
     <div class="section-t">Certificates (${certs.length})</div>
     ${certs.map(c => `<div class="list-row" style="cursor:pointer" onclick="openDrawer('cert','${jsq(c.serial)}')">${ic("cert")}<span class="mono" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">${esc(c.serial)}</span><span class="faint" style="white-space:nowrap">${fmt(c.na)}</span>${status(certStatus(c))}</div>`).join("") || `<div class="faint">None issued.</div>`}
     ${activity(g.id)}
@@ -735,6 +752,10 @@ const MODALS = {
     <label>Label</label><input id="mLabel" maxlength="200" value="${esc(arg.v)}" placeholder="e.g. gitlab-prod-1, rack B4" oninput="modal.arg.v=this.value" autofocus>
     <div class="hint">Free text for your Team, up to 200 characters. Leave empty to remove the label.</div>${errHtml()}</div>
     <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button class="primary" onclick="A.labelMachine('${jsq(arg.id)}', modal.arg.v)">${ic("check")}Save label</button></div>`; },
+  revokeEAB: (arg) => head("Revoke EAB Token", `<div class="muted mono" style="font-size:13px">${esc(arg.keyId)}</div>`) + `<div class="drawer-body">
+    <p class="muted">Nobody can enroll a machine with this token anymore. Machines already enrolled are not affected.</p>
+    <label>Comment</label><textarea id="mComment" placeholder="e.g. pasted into a ticket by mistake"></textarea>${errHtml()}</div>
+    <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button ${redBtn} onclick="A.revokeEAB('${jsq(arg.grantId)}', '${jsq(arg.keyId)}', v('mComment'))">Revoke EAB Token</button></div>`,
   deactivateMachine: (id) => { const a = accountOf(id), n = S.certs.filter(c => c.acc === id && !c.revoked && daysLeft(c.na) >= 0).length;
     return head("Deactivate machine", `<div class="muted" style="font-size:13px">${esc(a?.name || id)}</div>`) + `<div class="drawer-body">
     <p class="muted">The machine can no longer obtain or renew certificates. This cannot be undone; enroll the workload again with a new EAB Token to resume.</p>

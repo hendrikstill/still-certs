@@ -44,6 +44,8 @@ func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log) 
 	a.handle("POST /api/v1/grants/{id}/reject", a.rejectGrant)
 	a.handle("POST /api/v1/grants/{id}/revoke", a.revokeGrant)
 	a.handle("POST /api/v1/grants/{id}/eab-tokens", a.createEABToken)
+	a.handle("GET /api/v1/grants/{id}/eab-tokens", a.listEABTokens)
+	a.handle("POST /api/v1/grants/{id}/eab-tokens/{keyId}/revoke", a.revokeEABToken)
 	a.handle("GET /api/v1/grants/{id}/activity", a.grantActivity)
 	a.handle("GET /api/v1/certificates", a.listCertificates)
 	a.handle("GET /api/v1/machines", a.listMachines)
@@ -287,6 +289,21 @@ func (a *API) grantActivity(r *http.Request, p identity.Principal) (int, any, er
 	}
 	events, err := a.gov.GrantActivity(r.Context(), p, r.PathValue("id"), page)
 	return http.StatusOK, events, err
+}
+
+func (a *API) listEABTokens(r *http.Request, p identity.Principal) (int, any, error) {
+	tokens, err := a.gov.OutstandingEABTokens(r.Context(), p, r.PathValue("id"))
+	return http.StatusOK, paging.All(tokens), err
+}
+
+func (a *API) revokeEABToken(r *http.Request, p identity.Principal) (int, any, error) {
+	var body struct {
+		Comment string `json:"comment"`
+	}
+	if err := decode(r, &body); err != nil {
+		return 0, nil, err
+	}
+	return http.StatusNoContent, nil, a.gov.RevokeEABToken(r.Context(), p, r.PathValue("id"), r.PathValue("keyId"), body.Comment)
 }
 
 func (a *API) createEABToken(r *http.Request, p identity.Principal) (int, any, error) {

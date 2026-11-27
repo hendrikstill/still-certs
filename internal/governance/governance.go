@@ -656,6 +656,72 @@ func (s *Service) CreateEABToken(ctx context.Context, p identity.Principal, gran
 	return tok, err
 }
 
+// OutstandingEABToken is an EAB Token that can still be redeemed. Its HMAC key is never shown again.
+type OutstandingEABToken struct {
+	KeyID     string    `json:"keyId"`
+	CreatedBy string    `json:"createdBy"`
+	CreatedAt time.Time `json:"createdAt"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+const outstandingEAB = `used_at IS NULL AND revoked_at IS NULL AND expires_at > ?`
+
+// OutstandingEABTokens lists the Grant's unused, unexpired and unrevoked EAB Tokens, newest first.
+func (s *Service) OutstandingEABTokens(ctx context.Context, p identity.Principal, grantID string) ([]OutstandingEABToken, error) {
+	if _, err := s.GetGrant(ctx, p, grantID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT key_id, created_by, created_at, expires_at FROM eab_tokens
+		WHERE grant_id = ? AND `+outstandingEAB+` ORDER BY created_at DESC, rowid DESC`, grantID, unix(s.clock.Now()))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	tokens := []OutstandingEABToken{}
+	for rows.Next() {
+		var t OutstandingEABToken
+		var created, expires int64
+		if err := rows.Scan(&t.KeyID, &t.CreatedBy, &created, &expires); err != nil {
+			return nil, err
+		}
+		t.CreatedAt, t.ExpiresAt = time.Unix(0, created).UTC(), time.Unix(0, expires).UTC()
+		tokens = append(tokens, t)
+	}
+	return tokens, rows.Err()
+}
+
+// RevokeEABToken makes an outstanding EAB Token unusable, e.g. after it was lost or leaked.
+func (s *Service) RevokeEABToken(ctx context.Context, p identity.Principal, grantID, keyID, comment string) error {
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		g, err := s.loadGrant(ctx, tx, grantID)
+		if err != nil {
+			return err
+		}
+		switch {
+		case !canRead(p, g.Team):
+			return errf(KindNotFound, "grant %q not found", grantID)
+		case !p.Approver && !p.MemberOf(g.Team) && !p.TeamAdminOf(g.Team):
+			return errf(KindForbidden, "only IT-Security and the Team may revoke its EAB Tokens")
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE eab_tokens SET revoked_at = ? WHERE key_id = ? AND grant_id = ? AND `+outstandingEAB,
+			unix(s.clock.Now()), keyID, grantID, unix(s.clock.Now()))
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			var exists bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM eab_tokens WHERE key_id = ? AND grant_id = ?)`, keyID, grantID).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				return errf(KindNotFound, "EAB token %q not found", keyID)
+			}
+			return errf(KindConflict, "EAB token %q is already used, expired or revoked", keyID)
+		}
+		return s.audit.Append(ctx, tx, userActor(p), "eab_token.revoked", "grant:"+g.ID, map[string]string{"keyId": keyID, "comment": comment})
+	})
+}
+
 type Account struct {
 	ID      string `json:"id"`
 	GrantID string `json:"grantId"`
@@ -671,8 +737,8 @@ func (s *Service) RedeemEABToken(ctx context.Context, keyID, thumbprint, jwk str
 		var grantID string
 		var sealed []byte
 		var expires int64
-		var used sql.NullInt64
-		err := tx.QueryRowContext(ctx, `SELECT grant_id, hmac_sealed, expires_at, used_at FROM eab_tokens WHERE key_id = ?`, keyID).Scan(&grantID, &sealed, &expires, &used)
+		var used, revoked sql.NullInt64
+		err := tx.QueryRowContext(ctx, `SELECT grant_id, hmac_sealed, expires_at, used_at, revoked_at FROM eab_tokens WHERE key_id = ?`, keyID).Scan(&grantID, &sealed, &expires, &used, &revoked)
 		if err == sql.ErrNoRows {
 			return errf(KindUnauthorized, "unknown EAB key id")
 		}
@@ -682,6 +748,9 @@ func (s *Service) RedeemEABToken(ctx context.Context, keyID, thumbprint, jwk str
 		now := s.clock.Now()
 		if used.Valid {
 			return errf(KindUnauthorized, "EAB token has already been used")
+		}
+		if revoked.Valid {
+			return errf(KindUnauthorized, "EAB token has been revoked")
 		}
 		if !now.Before(time.Unix(0, expires)) {
 			return errf(KindUnauthorized, "EAB token has expired")

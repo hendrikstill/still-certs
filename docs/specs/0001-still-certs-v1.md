@@ -117,6 +117,7 @@ Everything is recorded in an append-only, hash-chained audit log that streams to
 38. As an operator, I want to configure a cert-manager ACME Issuer with the EAB Token stored in a Kubernetes Secret, so that Kubernetes workloads get Certificates with standard tooling.
 39. As an operator, I want to configure a Traefik certificate resolver with EAB, so that Traefik gets Certificates directly.
 40. As a Team member, I want an EAB Token to become unusable after one registration or once its TTL expires, so that a leaked token is of limited value.
+40a. As a Team member, Team Admin or Approver, I want to see a Grant's unused EAB Tokens with who created them and when, and revoke one with a comment, so that a lost or leaked token can be invalidated before it expires.
 41. As a Team member, I want each ACME Account bound to exactly one Grant, so that a compromised workload can only obtain names from that Grant.
 42. As a Team member, I want to list my Team's Machines (the user-facing name for ACME Accounts) and see which Grant each belongs to and when it last ordered, so that I know what's enrolled.
 42a. As a Team member, I want to give a Machine a free-text label, so that I recognise it.
@@ -163,7 +164,7 @@ Everything is recorded in an append-only, hash-chained audit log that streams to
 
 ### Audit
 
-55. As an Auditor, I want every decision and state change (sign-in, Zone assignment, Profile change, Grant request/approval/rejection/revision/revocation, EAB Token creation, account registration/deactivation, issuance, revocation, config-relevant admin action) recorded with actor, time and details, so that I can reconstruct what happened.
+55. As an Auditor, I want every decision and state change (sign-in, Zone assignment, Profile change, Grant request/approval/rejection/revision/revocation, EAB Token creation and revocation, account registration/deactivation, issuance, revocation, config-relevant admin action) recorded with actor, time and details, so that I can reconstruct what happened.
 56. As an Auditor, I want the audit log to be append-only and hash-chained, with a verification operation, so that tampering is detectable.
 57. As an Admin, I want to configure Audit Sinks (syslog, Elasticsearch), so that audit events reach the corporate SIEM.
 58. As an Auditor, I want to search and filter audit records in the UI and API, so that I can answer questions quickly.
