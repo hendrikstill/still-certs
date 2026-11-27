@@ -218,6 +218,7 @@
 "use strict";
 // ---------- icons (inline line icons) ----------
 const ICONS = {
+  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
   shield: '<path d="M12 3 4.5 6v5.5c0 4.5 3.2 8.3 7.5 9.5 4.3-1.2 7.5-5 7.5-9.5V6L12 3z"/><path d="m9 12 2 2 4-4"/>',
   grants: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
   inbox: '<path d="M4 13h4l2 3h4l2-3h4"/><path d="M5.5 5h13L21 13v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-6l2.5-8z"/>',
@@ -768,17 +769,21 @@ const MODALS = {
     ${z || g ? `<div class="note">${ic("alert")}<span>The Team still has ${z} Zone${z === 1 ? "" : "s"} and ${g} pending or active Grant${g === 1 ? "" : "s"}. Reassign the Zones and let the Grants end first.</span></div>` : ""}${errHtml()}</div>
     <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button ${redBtn} onclick="A.archiveTeam('${jsq(id)}')">Archive Team</button></div>`; },
   eab: ({ id, tok }) => {
+    // The HMAC key is never written into the examples, so copying or screen-sharing them doesn't leak it.
     const g = grant(id), dir = location.origin + "/acme/directory", kid = tok.keyId, hmac = tok.hmacKey, email = g.contacts[0] || "ops@example.corp";
     const q = (n) => n.startsWith("*") ? `'${n}'` : n, slug = (g.names[0] || g.id).replace(/^\*\./, "wildcard-").replace(/[^a-z0-9-]/g, "-");
     const snippets = {
-      certbot: `certbot certonly --server ${dir} \\\n  --eab-kid ${kid} --eab-hmac-key ${hmac} \\\n  --email ${email} --agree-tos --no-eff-email \\\n  --standalone ${g.names.map(n => "-d " + q(n)).join(" ")}`,
-      lego: `lego --server ${dir} \\\n  --eab --kid ${kid} --hmac ${hmac} \\\n  --email ${email} --accept-tos \\\n  ${g.names.map(n => "-d " + q(n)).join(" ")} --http run`,
-      "cert-manager": `apiVersion: v1\nkind: Secret\nmetadata:\n  name: still-certs-eab-${slug}\n  namespace: cert-manager\nstringData:\n  hmac: ${hmac}\n---\napiVersion: cert-manager.io/v1\nkind: ClusterIssuer\nmetadata:\n  name: still-certs-${slug}\nspec:\n  acme:\n    server: ${dir}\n    email: ${email}\n    privateKeySecretRef:\n      name: still-certs-${slug}-account\n    externalAccountBinding:\n      keyID: ${kid}\n      keySecretRef:\n        name: still-certs-eab-${slug}\n        key: hmac\n    solvers:\n      - http01:\n          ingress: {}`,
+      certbot: `# paste the HMAC key when prompted; it stays out of your shell history\nread -rs EAB_HMAC_KEY\ncertbot certonly --server ${dir} \\\n  --eab-kid ${kid} --eab-hmac-key "$EAB_HMAC_KEY" \\\n  --email ${email} --agree-tos --no-eff-email \\\n  --standalone ${g.names.map(n => "-d " + q(n)).join(" ")}`,
+      lego: `# paste the HMAC key when prompted; it stays out of your shell history\nread -rs EAB_HMAC_KEY\nlego --server ${dir} \\\n  --eab --kid ${kid} --hmac "$EAB_HMAC_KEY" \\\n  --email ${email} --accept-tos \\\n  ${g.names.map(n => "-d " + q(n)).join(" ")} --http run`,
+      "cert-manager": `# store the HMAC key first; paste it when prompted, then press Ctrl-D\n# kubectl -n cert-manager create secret generic still-certs-eab-${slug} --from-file=hmac=/dev/stdin\napiVersion: cert-manager.io/v1\nkind: ClusterIssuer\nmetadata:\n  name: still-certs-${slug}\nspec:\n  acme:\n    server: ${dir}\n    email: ${email}\n    privateKeySecretRef:\n      name: still-certs-${slug}-account\n    externalAccountBinding:\n      keyID: ${kid}\n      keySecretRef:\n        name: still-certs-eab-${slug}\n        key: hmac\n    solvers:\n      - http01:\n          ingress: {}`,
     };
     return head("Enroll a machine", `<div class="muted" style="font-size:13px">One-time credentials for ${esc(g.names.join(", "))}</div>`) + `<div class="drawer-body">
       <div class="note">${ic("clock")}<span>Valid until ${fmtT(dt(tok.expiresAt))} and usable once. It won't be shown again.</span></div>
       <label>ACME directory</label><input readonly value="${esc(dir)}" class="mono" onclick="this.select()">
-      <label>Key ID</label><input readonly value="${esc(kid)}" class="mono" onclick="this.select()"><label>HMAC key</label><input readonly value="${esc(hmac)}" class="mono" onclick="this.select()">
+      <label>Key ID</label><input readonly value="${esc(kid)}" class="mono" onclick="this.select()"><label>HMAC key <span class="faint">(secret)</span></label>
+      <div style="display:flex;gap:8px"><input id="eabHmac" type="password" readonly value="${esc(hmac)}" class="mono" autocomplete="off" style="flex:1">
+        <button onclick="const i=document.getElementById('eabHmac');i.type=i.type==='password'?'text':'password';this.lastChild.textContent=i.type==='password'?'Reveal':'Hide'">${ic("eye")}<span>Reveal</span></button>
+        <button onclick="copyText(document.getElementById('eabHmac').value,'HMAC key')">${ic("copy")}Copy</button></div>
       <label>Example</label><div class="seg">${Object.keys(snippets).map(k => `<button class="${eabTab === k ? "on" : ""}" onclick="eabTab='${k}';render()">${k}</button>`).join("")}</div>
       <div class="secret">${esc(snippets[eabTab])}<button onclick="copyText(this.parentNode.firstChild.textContent,'Example')">${ic("copy")}Copy</button></div>
     </div><div class="drawer-foot"><button class="primary" onclick="closeModal()">Done</button></div>`;
