@@ -33,3 +33,12 @@ tickets:
   urlTemplate: "https://jira.example.corp/browse/{key}"
   keyPattern: "^[A-Z][A-Z0-9_]+-[0-9]+$"
   required: false
+
+# E-mail notifications. Without smtp.host, no e-mail is sent.
+notifications:
+  smtp:
+    host: "smtp.example.corp"
+    port: 587            # STARTTLS is used when offered
+    from: "still-certs@example.corp"
+    # username: "still-certs"
+    # password: "..."

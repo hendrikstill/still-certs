@@ -161,6 +161,26 @@ var migrations = []string{
 			WHERE subject = 'grant:' || grants.id AND action = 'grant.revoked' ORDER BY seq DESC LIMIT 1);
 	 ALTER TABLE acme_accounts ADD COLUMN label TEXT NOT NULL DEFAULT '';`,
 	`ALTER TABLE eab_tokens ADD COLUMN revoked_at INTEGER;`,
+	// The notifier tails the audit log from this cursor; existing history is not replayed.
+	`CREATE TABLE notify_cursor (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);
+	 INSERT INTO notify_cursor (id, seq) SELECT 1, COALESCE(MAX(seq), 0) FROM audit_events;
+	 CREATE TABLE deliveries (
+		id TEXT PRIMARY KEY,
+		event_seq INTEGER NOT NULL,
+		channel TEXT NOT NULL,
+		recipient TEXT NOT NULL,
+		category TEXT NOT NULL,
+		grant_id TEXT NOT NULL DEFAULT '',
+		subject TEXT NOT NULL,
+		payload TEXT NOT NULL,
+		status TEXT NOT NULL,
+		attempts INTEGER NOT NULL DEFAULT 0,
+		last_error TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		next_attempt_at INTEGER NOT NULL,
+		sent_at INTEGER
+	 );
+	 CREATE INDEX deliveries_due ON deliveries (status, next_attempt_at);`,
 }
 
 func migrate(db *sql.DB) error {

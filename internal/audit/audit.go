@@ -84,6 +84,26 @@ func (l *Log) List(ctx context.Context, page paging.Request, scope string, scope
 	return paging.Finish(page, events, func(e Event) paging.Key { return paging.Key{K: e.Seq} }), rows.Err()
 }
 
+// After returns up to limit events following seq, oldest first, read inside tx.
+func (l *Log) After(ctx context.Context, tx store.DBTX, seq int64, limit int) ([]Event, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT seq, time, actor, action, subject, details FROM audit_events WHERE seq > ? ORDER BY seq LIMIT ?`, seq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var events []Event
+	for rows.Next() {
+		var e Event
+		var d string
+		if err := rows.Scan(&e.Seq, &e.Time, &e.Actor, &e.Action, &e.Subject, &d); err != nil {
+			return nil, err
+		}
+		e.Details = json.RawMessage(d)
+		events = append(events, e)
+	}
+	return events, rows.Err()
+}
+
 type Verification struct {
 	Valid           bool  `json:"valid"`
 	Events          int64 `json:"events"`

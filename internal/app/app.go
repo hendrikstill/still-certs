@@ -8,9 +8,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/hendrikstill/still-certs/internal/clock"
 	"github.com/hendrikstill/still-certs/internal/governance"
 	"github.com/hendrikstill/still-certs/internal/identity"
+	"github.com/hendrikstill/still-certs/internal/notify"
 	"github.com/hendrikstill/still-certs/internal/policy"
 	"github.com/hendrikstill/still-certs/internal/seal"
 	"github.com/hendrikstill/still-certs/internal/store"
@@ -40,6 +43,15 @@ type Config struct {
 	Tickets TicketConfig `yaml:"tickets"`
 	// Triage sets the thresholds of the Approver's Grant queues.
 	Triage governance.Triage `yaml:"triage"`
+	// Notifications configures e-mail delivery of domain events.
+	Notifications NotificationConfig `yaml:"notifications"`
+}
+
+type NotificationConfig struct {
+	// SMTP enables e-mail when smtp.host is set.
+	SMTP notify.SMTPConfig `yaml:"smtp"`
+	// PollInterval is how often new events and due deliveries are picked up (default 2s).
+	PollInterval time.Duration `yaml:"pollInterval"`
 }
 
 type TicketConfig = policy.TicketSystem
@@ -97,12 +109,17 @@ type Option func(*App)
 
 func WithClock(c clock.Clock) Option { return func(a *App) { a.clock = c } }
 
+// WithMailer replaces the SMTP mailer, e.g. with a recording fake.
+func WithMailer(m notify.Mailer) Option { return func(a *App) { a.mailer = m } }
+
 type App struct {
-	clock   clock.Clock
-	db      *sql.DB
-	ca      *ca.CA
-	gov     *governance.Service
-	handler http.Handler
+	clock    clock.Clock
+	mailer   notify.Mailer
+	notifier *notify.Notifier
+	db       *sql.DB
+	ca       *ca.CA
+	gov      *governance.Service
+	handler  http.Handler
 }
 
 func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
@@ -136,6 +153,18 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("oidc: %w", err)
 	}
 
+	if a.mailer == nil && cfg.Notifications.SMTP.Host != "" {
+		if a.mailer, err = notify.NewSMTP(cfg.Notifications.SMTP); err != nil {
+			a.db.Close()
+			return nil, fmt.Errorf("notifications: %w", err)
+		}
+	}
+	if a.mailer == nil {
+		slog.Warn("notifications: smtp.host is not set, e-mail is disabled")
+	}
+	a.notifier = notify.New(a.db, log, a.clock, a.mailer, notify.Config{BaseURL: base, PollInterval: cfg.Notifications.PollInterval})
+	a.notifier.Start()
+
 	mux := http.NewServeMux()
 	mux.Handle("/acme/", acme.New(a.gov, a.db, a.clock, base))
 	mux.Handle("/api/", api.New(a.gov, auth, log))
@@ -150,7 +179,10 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 
 func (a *App) Handler() http.Handler { return a.handler }
 
-func (a *App) Close() error { return a.db.Close() }
+func (a *App) Close() error {
+	a.notifier.Close()
+	return a.db.Close()
+}
 
 const sealIssuingKey = "issuing-ca-key"
 

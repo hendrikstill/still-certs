@@ -124,6 +124,7 @@ type env struct {
 	cfg    app.Config
 	stop   func()
 	teams  map[string]bool
+	mail   *fakeMailer
 }
 
 type envOption func(*app.Config)
@@ -151,11 +152,12 @@ func newEnv(t *testing.T, opts ...envOption) *env {
 			CommonName: "Test Corp",
 			RootKeyOut: filepath.Join(dir, "root-key.pem"),
 		},
+		Notifications: app.NotificationConfig{PollInterval: 5 * time.Millisecond},
 	}
 	for _, o := range opts {
 		o(&cfg)
 	}
-	e := &env{t: t, clock: clock, oidc: oidc, dbPath: cfg.DatabasePath, cfg: cfg, teams: map[string]bool{}}
+	e := &env{t: t, clock: clock, oidc: oidc, dbPath: cfg.DatabasePath, cfg: cfg, teams: map[string]bool{}, mail: &fakeMailer{}}
 	e.start()
 	t.Cleanup(func() { e.stop() })
 	return e
@@ -167,7 +169,7 @@ func (e *env) start() {
 	srv := httptest.NewUnstartedServer(nil)
 	e.url = "http://" + srv.Listener.Addr().String()
 	e.cfg.ExternalURL = e.url
-	a, err := app.New(e.t.Context(), e.cfg, app.WithClock(e.clock))
+	a, err := app.New(e.t.Context(), e.cfg, app.WithClock(e.clock), app.WithMailer(e.mail))
 	if err != nil {
 		e.t.Fatal(err)
 	}
