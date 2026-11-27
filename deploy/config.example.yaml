@@ -27,3 +27,10 @@ ca:
   # mode: generate
   # commonName: "Example Corp"
   # rootKeyOut: "/var/lib/still-certs/root-key.pem"
+
+# Optional: link Grants to change tickets. {key} is replaced by the ticket key.
+tickets:
+  system: "Jira"
+  urlTemplate: "https://jira.example.corp/browse/{key}"
+  keyPattern: "^[A-Z][A-Z0-9_]+-[0-9]+$"
+  required: false

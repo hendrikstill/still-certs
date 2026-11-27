@@ -21,6 +21,19 @@ func TestUIIsServedWithItsSignInConfig(t *testing.T) {
 	}
 }
 
+func TestUIMayOnlyConnectToItselfAndTheIdentityProvider(t *testing.T) {
+	e := newEnv(t)
+	res, err := http.Get(e.url + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	csp := res.Header.Get("Content-Security-Policy")
+	if want := "connect-src 'self' " + e.oidc.srv.URL + ";"; !strings.Contains(csp, want) {
+		t.Errorf("CSP %q, want it to contain %q", csp, want)
+	}
+}
+
 func TestUsersSeeWhoTheyAreAndTheGrantsTheyMayRead(t *testing.T) {
 	e := newEnv(t)
 	e.webProfile()

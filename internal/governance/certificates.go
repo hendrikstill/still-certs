@@ -53,8 +53,8 @@ type Order struct {
 	CreatedAt time.Time
 }
 
-// Client is the network origin of an ACME request.
-type Client struct {
+// Origin is where an ACME request came from: source address and User-Agent.
+type Origin struct {
 	IP        string
 	UserAgent string
 }

@@ -55,6 +55,13 @@ func TestTeamRevokesOwnCertificateAndItAppearsOnTheCRL(t *testing.T) {
 	if !e.crlSerials()[serial] {
 		t.Error("revoked serial missing from CRL")
 	}
+	var listed []struct {
+		Reason string `json:"reason"`
+	}
+	e.call(e.member("shop"), "GET", "/api/v1/grants/"+g.ID+"/certificates", nil, http.StatusOK, &listed)
+	if len(listed) != 1 || listed[0].Reason != "keyCompromise" {
+		t.Errorf("listed revocation reason %+v, want keyCompromise", listed)
+	}
 }
 
 func TestRevokingAGrantDeactivatesAccountsAndOptionallyRevokesCertificates(t *testing.T) {

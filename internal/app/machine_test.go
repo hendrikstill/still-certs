@@ -109,3 +109,35 @@ func TestIssuanceAndMachinesAreTraceable(t *testing.T) {
 	e.call(e.member("other"), "GET", "/api/v1/accounts/"+m.ID, nil, http.StatusNotFound, nil)
 	e.call(e.member("other"), "GET", "/api/v1/grants/"+g.ID+"/accounts", nil, http.StatusNotFound, nil)
 }
+
+func TestACertificateForOtherNamesIsNotARenewal(t *testing.T) {
+	e := newEnv(t)
+	g := e.approvedGrant("shop", "shop.corp", "www.shop.corp", "api.shop.corp")
+	c := e.enroll("shop", g.ID)
+	serial := func(names ...string) string {
+		chain, err := obtain(t.Context(), c, ecKey(), t, names...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.verify(chain, e.rootPool()).SerialNumber.Text(16)
+	}
+	www := serial("www.shop.corp")
+	e.clock.Advance(time.Hour)
+	api := serial("api.shop.corp")
+	e.clock.Advance(time.Hour)
+	renewed := serial("www.shop.corp")
+
+	detail := func(serial string) issuance {
+		var d struct {
+			Issuance issuance `json:"issuance"`
+		}
+		e.call(e.member("shop"), "GET", "/api/v1/certificates/"+serial, nil, http.StatusOK, &d)
+		return d.Issuance
+	}
+	if got := detail(api); got.RenewalOf != "" || got.ReplacedBy != "" {
+		t.Errorf("api certificate linked as renewal: %+v", got)
+	}
+	if got := detail(renewed); got.RenewalOf != www {
+		t.Errorf("renewed www certificate renewalOf %q, want %s", got.RenewalOf, www)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io/fs"
 	"net/http"
+	"net/url"
 
 	"github.com/hendrikstill/still-certs/internal/policy"
 )
@@ -22,6 +23,11 @@ type Config struct {
 
 func New(cfg Config) http.Handler {
 	files, _ := fs.Sub(static, "static")
+	connect := "'self'"
+	if u, err := url.Parse(cfg.Issuer); err == nil && u.Host != "" {
+		connect += " " + u.Scheme + "://" + u.Host
+	}
+	csp := "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src " + connect + "; frame-ancestors 'none'"
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ui/config.json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -30,7 +36,7 @@ func New(cfg Config) http.Handler {
 	})
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src *; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", csp)
 		http.ServeFileFS(w, r, files, "index.html")
 	})
 	return mux

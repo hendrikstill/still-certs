@@ -52,9 +52,8 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) { a.mux.ServeHTT
 
 func (a *API) handle(pattern string, h handlerFunc) {
 	a.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-		p, err := a.auth.Authenticate(r)
-		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, errorBody{"authentication required"})
+		p, ok := a.authenticate(w, r)
+		if !ok {
 			return
 		}
 		status, body, err := h(r, p)
@@ -64,6 +63,16 @@ func (a *API) handle(pattern string, h handlerFunc) {
 		}
 		writeJSON(w, status, body)
 	})
+}
+
+// authenticate answers 401 itself when the request carries no valid ID token.
+func (a *API) authenticate(w http.ResponseWriter, r *http.Request) (identity.Principal, bool) {
+	p, err := a.auth.Authenticate(r)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, errorBody{"authentication required"})
+		return p, false
+	}
+	return p, true
 }
 
 type errorBody struct {
@@ -221,9 +230,8 @@ func (a *API) getCertificate(r *http.Request, p identity.Principal) (int, any, e
 }
 
 func (a *API) downloadCertificate(w http.ResponseWriter, r *http.Request) {
-	p, err := a.auth.Authenticate(r)
-	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, errorBody{"authentication required"})
+	p, ok := a.authenticate(w, r)
+	if !ok {
 		return
 	}
 	d, err := a.gov.DownloadCertificate(r.Context(), p, r.PathValue("serial"), r.URL.Query().Get("format"))

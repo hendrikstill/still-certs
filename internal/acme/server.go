@@ -236,7 +236,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, mode keyMo
 	}
 	req.payload = payload
 	if req.account.ID != "" {
-		if err := s.gov.TouchAccount(r.Context(), req.account.ID, clientOf(r)); err != nil {
+		if err := s.gov.TouchAccount(r.Context(), req.account.ID, originOf(r)); err != nil {
 			s.fail(w, r, err)
 			return nil, false
 		}
@@ -244,12 +244,12 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, mode keyMo
 	return req, true
 }
 
-func clientOf(r *http.Request) governance.Client {
+func originOf(r *http.Request) governance.Origin {
 	ip, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		ip = r.RemoteAddr
 	}
-	return governance.Client{IP: ip, UserAgent: r.UserAgent()}
+	return governance.Origin{IP: ip, UserAgent: r.UserAgent()}
 }
 
 func thumbprint(jwk *jose.JSONWebKey) (string, error) {
@@ -315,7 +315,7 @@ func (s *Server) newAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jwkJSON, _ := json.Marshal(req.jwk)
-	acct, err := s.gov.RedeemEABToken(r.Context(), eh.KeyID, thumb, string(jwkJSON), p.Contact, clientOf(r), func(hmacKey []byte) error {
+	acct, err := s.gov.RedeemEABToken(r.Context(), eh.KeyID, thumb, string(jwkJSON), p.Contact, originOf(r), func(hmacKey []byte) error {
 		inner, err := eab.Verify(hmacKey)
 		if err != nil {
 			return errors.New("bad MAC")
@@ -577,7 +577,7 @@ func (s *Server) finalize(w http.ResponseWriter, r *http.Request) {
 		s.problem(w, r, http.StatusBadRequest, "badCSR", "csr is not base64url")
 		return
 	}
-	cert, err := s.gov.Issue(r.Context(), req.account.ID, o.Names, csr, governance.Order{ID: o.ID, CreatedAt: o.CreatedAt}, clientOf(r), func(tx store.DBTX, serial string) error {
+	cert, err := s.gov.Issue(r.Context(), req.account.ID, o.Names, csr, governance.Order{ID: o.ID, CreatedAt: o.CreatedAt}, originOf(r), func(tx store.DBTX, serial string) error {
 		res, err := tx.ExecContext(r.Context(), `UPDATE acme_orders SET status = 'valid', cert_serial = ? WHERE id = ? AND status = 'ready'`, serial, o.ID)
 		if err != nil {
 			return err

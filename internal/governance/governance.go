@@ -626,7 +626,7 @@ type Account struct {
 
 // RedeemEABToken creates an ACME Account bound to the token's Grant. verify must check the
 // EAB signature with the token's HMAC key. The token can be redeemed exactly once.
-func (s *Service) RedeemEABToken(ctx context.Context, keyID, thumbprint, jwk string, contact []string, client Client, verify func(hmacKey []byte) error) (Account, error) {
+func (s *Service) RedeemEABToken(ctx context.Context, keyID, thumbprint, jwk string, contact []string, origin Origin, verify func(hmacKey []byte) error) (Account, error) {
 	var acct Account
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		var grantID string
@@ -667,7 +667,7 @@ func (s *Service) RedeemEABToken(ctx context.Context, keyID, thumbprint, jwk str
 		}
 		contactJSON, _ := json.Marshal(contact)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO acme_accounts (id, thumbprint, jwk, grant_id, status, created_at, eab_key_id, contact, last_seen_at, last_ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			acct.ID, thumbprint, jwk, acct.GrantID, acct.Status, unix(now), keyID, string(contactJSON), unix(now), client.IP, client.UserAgent); err != nil {
+			acct.ID, thumbprint, jwk, acct.GrantID, acct.Status, unix(now), keyID, string(contactJSON), unix(now), origin.IP, origin.UserAgent); err != nil {
 			return err
 		}
 		if res, err := tx.ExecContext(ctx, `UPDATE eab_tokens SET used_at = ? WHERE key_id = ? AND used_at IS NULL`, unix(now), keyID); err != nil {
@@ -786,7 +786,7 @@ func (s *Service) AuthorizeOrder(ctx context.Context, accountID string, names []
 
 // Issue signs a certificate for the account. record runs inside the issuing transaction with the new
 // serial (the ACME order claims itself there); if it fails, nothing is persisted or returned.
-func (s *Service) Issue(ctx context.Context, accountID string, names []string, csrDER []byte, order Order, client Client, record func(tx store.DBTX, serial string) error) (*x509.Certificate, error) {
+func (s *Service) Issue(ctx context.Context, accountID string, names []string, csrDER []byte, order Order, origin Origin, record func(tx store.DBTX, serial string) error) (*x509.Certificate, error) {
 	var cert *x509.Certificate
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		g, prof, names, err := s.authorize(ctx, tx, accountID, names)
@@ -808,15 +808,15 @@ func (s *Service) Issue(ctx context.Context, accountID string, names []string, c
 		if err != nil {
 			return err
 		}
-		var prev string
-		if err := tx.QueryRowContext(ctx, `SELECT serial FROM certificates WHERE account_id = ? ORDER BY issued_at DESC, not_before DESC LIMIT 1`, accountID).Scan(&prev); err != nil && err != sql.ErrNoRows {
+		prev, err := s.predecessor(ctx, tx, accountID, names)
+		if err != nil {
 			return err
 		}
 		namesJSON, _ := json.Marshal(names)
 		serial := SerialString(cert.SerialNumber)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO certificates (serial, grant_id, account_id, names, not_before, not_after, der, order_id, order_created_at, issued_at, renewal_of, source_ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			serial, g.ID, accountID, string(namesJSON), unix(cert.NotBefore), unix(cert.NotAfter), cert.Raw,
-			order.ID, unix(order.CreatedAt), unix(s.clock.Now()), prev, client.IP, client.UserAgent); err != nil {
+			order.ID, unix(order.CreatedAt), unix(s.clock.Now()), prev, origin.IP, origin.UserAgent); err != nil {
 			return err
 		}
 		if err := record(tx, serial); err != nil {
@@ -845,7 +845,7 @@ type Certificate struct {
 	NotBefore time.Time  `json:"notBefore"`
 	NotAfter  time.Time  `json:"notAfter"`
 	RevokedAt *time.Time `json:"revokedAt,omitempty"`
-	Reason    int        `json:"reason,omitempty"`
+	Reason    string     `json:"reason,omitempty"`
 	der       []byte
 }
 
@@ -856,8 +856,12 @@ func scanCert(row interface{ Scan(...any) error }) (Certificate, error) {
 	var names string
 	var nb, na int64
 	var revoked sql.NullInt64
-	if err := row.Scan(&c.Serial, &c.GrantID, &c.AccountID, &names, &nb, &na, &c.der, &revoked, &c.Reason); err != nil {
+	var reason int
+	if err := row.Scan(&c.Serial, &c.GrantID, &c.AccountID, &names, &nb, &na, &c.der, &revoked, &reason); err != nil {
 		return c, err
+	}
+	if revoked.Valid {
+		c.Reason = reasonName(reason)
 	}
 	json.Unmarshal([]byte(names), &c.Names)
 	c.NotBefore, c.NotAfter, c.RevokedAt = time.Unix(0, nb).UTC(), time.Unix(0, na).UTC(), fromUnix(revoked)
@@ -892,6 +896,29 @@ func (s *Service) ListCertificates(ctx context.Context, p identity.Principal, gr
 	return out, rows.Err()
 }
 
+// predecessor returns the account's latest Certificate for the same set of names, which a new issuance renews.
+func (s *Service) predecessor(ctx context.Context, tx store.DBTX, accountID string, names []string) (string, error) {
+	want := slices.Sorted(slices.Values(names))
+	rows, err := tx.QueryContext(ctx, `SELECT serial, names FROM certificates WHERE account_id = ? ORDER BY issued_at DESC, not_before DESC`, accountID)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var serial, namesJSON string
+		if err := rows.Scan(&serial, &namesJSON); err != nil {
+			return "", err
+		}
+		var got []string
+		json.Unmarshal([]byte(namesJSON), &got)
+		slices.Sort(got)
+		if slices.Equal(got, want) {
+			return serial, nil
+		}
+	}
+	return "", rows.Err()
+}
+
 // CertificateChain returns the leaf and Issuing CA DER for a Certificate issued to the account.
 func (s *Service) CertificateChain(ctx context.Context, accountID, serial string) ([][]byte, error) {
 	c, err := s.loadCert(ctx, s.db, serial)
@@ -913,6 +940,18 @@ type CertificateRevocation struct {
 var revocationReasons = map[string]int{
 	"": 0, "unspecified": 0, "keyCompromise": 1, "cACompromise": 2, "affiliationChanged": 3,
 	"superseded": 4, "cessationOfOperation": 5, "certificateHold": 6, "privilegeWithdrawn": 9, "aACompromise": 10,
+}
+
+func reasonName(code int) string {
+	for name, c := range revocationReasons {
+		if c == code && name != "" {
+			if code == 0 {
+				return "unspecified"
+			}
+			return name
+		}
+	}
+	return "unspecified"
 }
 
 func validReasonCode(code int) bool {
@@ -976,7 +1015,7 @@ func (s *Service) revokeCert(ctx context.Context, serial string, reason int, act
 			return errf(KindConflict, "certificate is already revoked")
 		}
 		now := s.clock.Now().UTC()
-		c.RevokedAt, c.Reason = &now, reason
+		c.RevokedAt, c.Reason = &now, reasonName(reason)
 		if _, err := tx.ExecContext(ctx, `UPDATE certificates SET revoked_at = ?, reason = ? WHERE serial = ?`, unix(now), reason, c.Serial); err != nil {
 			return err
 		}

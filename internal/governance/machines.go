@@ -104,7 +104,7 @@ func (s *Service) GetMachine(ctx context.Context, p identity.Principal, id strin
 }
 
 // TouchAccount records the latest authenticated contact of an ACME Account.
-func (s *Service) TouchAccount(ctx context.Context, id string, c Client) error {
+func (s *Service) TouchAccount(ctx context.Context, id string, c Origin) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE acme_accounts SET last_seen_at = ?, last_ip = ?, user_agent = ? WHERE id = ?`, unix(s.clock.Now()), c.IP, c.UserAgent, id)
 	return err
 }
