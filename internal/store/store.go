@@ -207,6 +207,41 @@ var migrations = []string{
 		superseded INTEGER NOT NULL DEFAULT 0
 	 );
 	 CREATE INDEX warnings_pending ON warnings (grant_id) WHERE sent_at IS NULL;`,
+	// users remembers each sign-in's e-mail and roles, so notifications can reach people between sign-ins.
+	`CREATE TABLE users (
+		subject TEXT PRIMARY KEY,
+		email TEXT NOT NULL,
+		roles TEXT NOT NULL,
+		last_seen_at INTEGER NOT NULL
+	 );
+	 CREATE TABLE subscriptions (
+		subject TEXT PRIMARY KEY REFERENCES users(subject),
+		teams TEXT NOT NULL,
+		categories TEXT NOT NULL,
+		time_zone TEXT NOT NULL,
+		updated_at INTEGER NOT NULL
+	 );
+	 CREATE TABLE digest_items (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		subject TEXT NOT NULL,
+		rhythm TEXT NOT NULL,
+		category TEXT NOT NULL,
+		summary TEXT NOT NULL,
+		team TEXT NOT NULL,
+		link TEXT NOT NULL,
+		created_at INTEGER NOT NULL
+	 );
+	 CREATE INDEX digest_items_by_subject ON digest_items (subject, rhythm);
+	 CREATE TABLE digests_sent (
+		subject TEXT NOT NULL,
+		rhythm TEXT NOT NULL,
+		sent_at INTEGER NOT NULL,
+		PRIMARY KEY (subject, rhythm)
+	 );
+	 CREATE TABLE escalations (
+		grant_id TEXT PRIMARY KEY REFERENCES grants(id),
+		escalated_at INTEGER NOT NULL
+	 );`,
 }
 
 func migrate(db *sql.DB) error {

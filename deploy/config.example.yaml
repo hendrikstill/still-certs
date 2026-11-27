@@ -42,6 +42,10 @@ notifications:
     from: "still-certs@example.corp"
     # username: "still-certs"
     # password: "..."
+  # Digests go out at 08:00 and requests escalate after 3 working days in this time zone (default UTC).
+  timeZone: "Europe/Berlin"
+  # Receives waiting Grant requests, escalations and 7-day Grant expiry warnings.
+  itSecurityMailbox: "it-security@example.corp"
   # Global webhooks receive the events of all Teams (e.g. a SIEM). Requests are signed:
   # X-Still-Certs-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>
   # Teams configure their own webhook in the console.

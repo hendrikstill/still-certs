@@ -54,6 +54,10 @@ type NotificationConfig struct {
 	PollInterval time.Duration `yaml:"pollInterval"`
 	// Webhooks receive the events of all Teams in their categories, signed with their secret.
 	Webhooks []WebhookConfig `yaml:"webhooks"`
+	// ITSecurityMailbox receives waiting requests, escalations and 7-day Grant expiry warnings.
+	ITSecurityMailbox string `yaml:"itSecurityMailbox"`
+	// TimeZone is the IANA time zone for Digests and working days (default UTC); users can override it.
+	TimeZone string `yaml:"timeZone"`
 }
 
 type WebhookConfig = notify.WebhookConfig
@@ -170,8 +174,13 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if a.mailer == nil {
 		slog.Warn("notifications: smtp.host is not set, e-mail is disabled")
 	}
+	tz, err := time.LoadLocation(cfg.Notifications.TimeZone)
+	if err != nil {
+		a.db.Close()
+		return nil, fmt.Errorf("notifications.timeZone: %w", err)
+	}
 	a.notifier = notify.New(a.db, log, a.clock, a.mailer, a.gov, notify.Config{BaseURL: base, PollInterval: cfg.Notifications.PollInterval,
-		Webhooks: cfg.Notifications.Webhooks, HTTPClient: a.httpClient})
+		Webhooks: cfg.Notifications.Webhooks, HTTPClient: a.httpClient, ITSecurityMailbox: strings.ToLower(cfg.Notifications.ITSecurityMailbox), TimeZone: tz})
 	a.notifier.Start()
 
 	mux := http.NewServeMux()

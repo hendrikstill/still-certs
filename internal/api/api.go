@@ -27,6 +27,8 @@ type handlerFunc func(r *http.Request, p identity.Principal) (int, any, error)
 func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log) *API {
 	a := &API{gov: gov, auth: auth, audit: log, mux: http.NewServeMux()}
 	a.handle("GET /api/v1/me", a.me)
+	a.handle("GET /api/v1/me/notifications", a.mySubscription)
+	a.handle("PUT /api/v1/me/notifications", a.setMySubscription)
 	a.handle("GET /api/v1/profiles", a.listProfiles)
 	a.handle("POST /api/v1/profiles", a.createProfile)
 	a.handle("GET /api/v1/teams", a.listTeams)
@@ -202,6 +204,20 @@ func (a *API) setTeamAddresses(r *http.Request, p identity.Principal) (int, any,
 	}
 	t, err := a.gov.SetDefaultNotificationAddresses(r.Context(), p, r.PathValue("id"), body.Addresses)
 	return http.StatusOK, t, err
+}
+
+func (a *API) mySubscription(r *http.Request, p identity.Principal) (int, any, error) {
+	sub, err := a.gov.MySubscription(r.Context(), p)
+	return http.StatusOK, sub, err
+}
+
+func (a *API) setMySubscription(r *http.Request, p identity.Principal) (int, any, error) {
+	var body governance.Subscription
+	if err := decode(r, &body); err != nil {
+		return 0, nil, err
+	}
+	sub, err := a.gov.SetMySubscription(r.Context(), p, body)
+	return http.StatusOK, sub, err
 }
 
 func (a *API) setTeamWebhook(r *http.Request, p identity.Principal) (int, any, error) {

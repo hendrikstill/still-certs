@@ -26,11 +26,15 @@ type Config struct {
 type Directory interface {
 	// TeamsOf returns the Teams whose member group or Team Admin group is among groups.
 	TeamsOf(ctx context.Context, subject string, groups []string) (member, admin []string, err error)
+	// SignedIn records an authenticated user, e.g. to keep notifying them between sign-ins.
+	SignedIn(ctx context.Context, p Principal) error
 }
 
 // Principal is an authenticated user. Team membership is read live from the token.
 type Principal struct {
 	Subject string
+	// Email is the verified e-mail address from the sign-in, if any.
+	Email string
 	// Teams includes the Teams the user administers.
 	Teams      []string
 	AdminTeams []string
@@ -90,6 +94,9 @@ func (a *Authenticator) Authenticate(r *http.Request) (Principal, error) {
 		}
 	}
 	p := Principal{Subject: tok.Subject}
+	if email, ok := claims["email"].(string); ok && claims["email_verified"] != false {
+		p.Email = strings.ToLower(email)
+	}
 	if p.Teams, p.AdminTeams, err = a.dir.TeamsOf(r.Context(), p.Subject, groups); err != nil {
 		return Principal{}, err
 	}
@@ -97,6 +104,9 @@ func (a *Authenticator) Authenticate(r *http.Request) (Principal, error) {
 		p.Approver = p.Approver || slices.Contains(a.cfg.ApproverGroups, g)
 		p.Admin = p.Admin || slices.Contains(a.cfg.AdminGroups, g)
 		p.Auditor = p.Auditor || slices.Contains(a.cfg.AuditorGroups, g)
+	}
+	if err := a.dir.SignedIn(r.Context(), p); err != nil {
+		return Principal{}, err
 	}
 	return p, nil
 }

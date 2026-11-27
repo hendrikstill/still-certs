@@ -76,7 +76,8 @@ type raised struct {
 }
 
 // scan raises the time-based warnings whose thresholds have been crossed and sends the due bundles as
-// grant.warnings_raised audit events, which the notifier then routes like any other event.
+// grant.warnings_raised audit events, which the notifier then routes like any other event. It also
+// escalates long-waiting requests and queues the due Digests.
 func (n *Notifier) scan(ctx context.Context) error {
 	now := n.clock.Now()
 	if now.Before(n.nextScan) {
@@ -111,6 +112,12 @@ func (n *Notifier) scan(ctx context.Context) error {
 		}
 	}
 	if err := n.sendBundles(ctx, tx, now); err != nil {
+		return err
+	}
+	if err := n.escalate(ctx, tx, now); err != nil {
+		return err
+	}
+	if err := n.sendDigests(ctx, tx, now); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

@@ -41,6 +41,10 @@ type Config struct {
 	Webhooks     []WebhookConfig
 	// HTTPClient sends webhooks; the default has a 10s timeout.
 	HTTPClient *http.Client
+	// ITSecurityMailbox receives waiting requests, escalations and 7-day Grant expiry warnings.
+	ITSecurityMailbox string
+	// TimeZone is where Digests go out at 08:00 and working days are counted, unless a user overrides it.
+	TimeZone *time.Location
 }
 
 type Notifier struct {
@@ -60,6 +64,9 @@ type Notifier struct {
 func New(db *sql.DB, log *audit.Log, c clock.Clock, mailer Mailer, teams TeamWebhooks, cfg Config) *Notifier {
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 2 * time.Second
+	}
+	if cfg.TimeZone == nil {
+		cfg.TimeZone = time.UTC
 	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: webhookTimeout}
@@ -136,12 +143,7 @@ func (n *Notifier) fanOut(ctx context.Context) error {
 			return err
 		}
 		for _, d := range ds {
-			p, err := json.Marshal(d.payload)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO deliveries (id, event_seq, channel, recipient, category, grant_id, subject, payload, status, created_at, next_attempt_at, dedupe_key)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, newID(), ev.Seq, d.channel, d.recipient, d.category, d.grantID, d.subject, string(p), statusPending, now, now, d.dedupeKey); err != nil {
+			if err := insertDelivery(ctx, tx, ev.Seq, d, now); err != nil {
 				return err
 			}
 		}
@@ -150,6 +152,17 @@ func (n *Notifier) fanOut(ctx context.Context) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// insertDelivery queues d; eventSeq is 0 for deliveries that bundle several events, such as Digests.
+func insertDelivery(ctx context.Context, tx *sql.Tx, eventSeq int64, d delivery, now int64) error {
+	p, err := json.Marshal(d.payload)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO deliveries (id, event_seq, channel, recipient, category, grant_id, subject, payload, status, created_at, next_attempt_at, dedupe_key)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, newID(), eventSeq, d.channel, d.recipient, d.category, d.grantID, d.subject, string(p), statusPending, now, now, d.dedupeKey)
+	return err
 }
 
 type due struct {

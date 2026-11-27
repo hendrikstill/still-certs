@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	htmltemplate "html/template"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
@@ -65,6 +66,8 @@ type message struct {
 	Once string
 	// Data is structured detail for webhooks, e.g. the list of warnings.
 	Data any
+	// Approvers marks messages for Approvers and the IT-Security mailbox only, such as waiting requests.
+	Approvers bool
 }
 
 // failureNoticeInterval is how often one Machine's failed issuance is reported.
@@ -72,13 +75,15 @@ const failureNoticeInterval = 24 * time.Hour
 
 // eventDetails holds the audit details fields notifications use.
 type eventDetails struct {
-	Comment   string    `json:"comment"`
-	Cause     string    `json:"cause"`
-	AccountID string    `json:"accountId"`
-	KeyID     string    `json:"keyId"`
-	EABKeyID  string    `json:"eabKeyId"`
-	Reason    any       `json:"reason"`
-	Warnings  []warning `json:"warnings"`
+	Comment       string    `json:"comment"`
+	Cause         string    `json:"cause"`
+	AccountID     string    `json:"accountId"`
+	KeyID         string    `json:"keyId"`
+	EABKeyID      string    `json:"eabKeyId"`
+	Reason        any       `json:"reason"`
+	Warnings      []warning `json:"warnings"`
+	Justification string    `json:"justification"`
+	WorkingDays   int       `json:"workingDays"`
 }
 
 // route maps an audit event to the deliveries it causes; most events cause none.
@@ -115,20 +120,102 @@ func (n *Notifier) route(ctx context.Context, tx store.DBTX, ev audit.Event) ([]
 	if err != nil {
 		return nil, err
 	}
+	if ev.Action == "grant.approved" && g.ExpiresAt != nil {
+		m.Fields = append(m.Fields, [2]string{"Valid until", g.ExpiresAt.Format("2 Jan 2006")})
+	}
+	toMailbox, forMailbox := n.mailboxMessage(m, d)
+	m, forMailbox = n.aboutGrant(m, g), n.aboutGrant(forMailbox, g)
+	var out []delivery
+	if !m.Approvers {
+		if out, err = n.mailAll(g.Addresses, g.ID, m); err != nil {
+			return nil, err
+		}
+		hooks, err := n.webhooks(ctx, tx, ev, g, m)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, hooks...)
+	}
+	if toMailbox && !mailedTo(out, n.cfg.ITSecurityMailbox) {
+		mail, err := render(n.cfg.ITSecurityMailbox, forMailbox, "You receive this as the IT-Security mailbox.")
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, delivery{channel: channelEmail, recipient: mail.To, category: m.Category, grantID: g.ID, subject: mail.Subject, payload: mail})
+	}
+	subs, err := n.subscriptions(ctx, tx, g, m, out)
+	return append(out, subs...), err
+}
+
+// aboutGrant adds the Grant's names, Team and link to m.
+func (n *Notifier) aboutGrant(m message, g grantInfo) message {
 	m.Subject += ": " + shortNames(g.Names)
 	m.Fields = append([][2]string{{"Names", strings.Join(g.Names, ", ")}, {"Team", g.TeamName}}, m.Fields...)
 	if m.Link == "" {
 		m.Link, m.LinkText = n.link("grant", g.ID), "Open the Grant"
 	}
-	if ev.Action == "grant.approved" && g.ExpiresAt != nil {
-		m.Fields = append(m.Fields, [2]string{"Valid until", g.ExpiresAt.Format("2 Jan 2006")})
+	return m
+}
+
+// mailboxMessage decides whether the IT-Security mailbox gets m: waiting and escalated requests, and of
+// warnings only the 7-day Grant expiry ones.
+func (n *Notifier) mailboxMessage(m message, d eventDetails) (bool, message) {
+	if n.cfg.ITSecurityMailbox == "" || n.mailer == nil {
+		return false, m
 	}
-	mails, err := n.mailAll(g.Addresses, g.ID, m)
+	if m.Approvers {
+		return true, m
+	}
+	for _, w := range d.Warnings {
+		if w.Kind == warnGrantExpiry && w.Days == 7 {
+			return true, message{Category: Warnings, Subject: w.title(), Intro: "A Grant expires in a week; its Team may need a new one.",
+				Fields: [][2]string{{w.title(), w.detail()}}}
+		}
+	}
+	return false, m
+}
+
+func mailedTo(ds []delivery, addr string) bool {
+	return slices.ContainsFunc(ds, func(d delivery) bool { return d.channel == channelEmail && d.recipient == addr })
+}
+
+// subscriptions delivers m to the Personal Subscriptions that want it now and queues it for those that
+// want it in a Digest. Waiting requests are listed in Digests from the Grants themselves, not queued.
+func (n *Notifier) subscriptions(ctx context.Context, tx store.DBTX, g grantInfo, m message, already []delivery) ([]delivery, error) {
+	if n.mailer == nil {
+		return nil, nil
+	}
+	subs, err := governance.Subscribers(ctx, tx, n.clock.Now())
 	if err != nil {
 		return nil, err
 	}
-	hooks, err := n.webhooks(ctx, tx, ev, g, m)
-	return append(mails, hooks...), err
+	var out []delivery
+	for _, s := range subs {
+		if (m.Approvers && !s.Approver) || mailedTo(already, s.Email) || mailedTo(out, s.Email) {
+			continue
+		}
+		switch r := s.RhythmFor(g.Team, m.Category); r {
+		case governance.RhythmImmediate:
+			mail, err := render(s.Email, m, n.subscriptionFooter(m.Category))
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, delivery{channel: channelEmail, recipient: s.Email, category: m.Category, grantID: g.ID, subject: mail.Subject, payload: mail})
+		case governance.RhythmDaily, governance.RhythmWeekly:
+			if m.Approvers {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO digest_items (subject, rhythm, category, summary, team, link, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				s.Subject, r, m.Category, m.Subject, g.TeamName, m.Link, n.clock.Now().UnixNano()); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
+func (n *Notifier) subscriptionFooter(category string) string {
+	return fmt.Sprintf("You receive this through your Personal Subscription (category %s). Change it under My notifications: %s/#/me/notifications", category, n.cfg.BaseURL)
 }
 
 // compose writes the message for an event about a Grant, its Machines or Certificates.
@@ -137,6 +224,12 @@ func (n *Notifier) compose(ev audit.Event, d eventDetails) (message, bool) {
 	who := actorName(ev.Actor)
 	_, subjectID, _ := strings.Cut(ev.Subject, ":")
 	switch ev.Action {
+	case "grant.requested":
+		return message{Category: Decisions, Approvers: true, Subject: "Grant request waiting", Quote: d.Justification,
+			Intro: fmt.Sprintf("%s requested a Grant. It waits for an Approver.", who), LinkText: "Review the request"}, true
+	case "grant.request_escalated":
+		return message{Category: Decisions, Approvers: true, Subject: "Grant request escalated",
+			Intro: fmt.Sprintf("This Grant request has been waiting for an Approver for %d working days.", d.WorkingDays), LinkText: "Review the request"}, true
 	case "grant.approved":
 		return message{Category: Decisions, Subject: "Grant approved", Quote: d.Comment,
 			Intro: fmt.Sprintf("Your Grant was approved by %s. Machines can now be enrolled with an EAB Token.", who)}, true
@@ -207,7 +300,7 @@ func (n *Notifier) mailAll(addresses []policy.NotificationAddress, grantID strin
 			continue
 		}
 		a := na.Address
-		mail, err := render(a, m)
+		mail, err := render(a, m, fmt.Sprintf("You receive this as a Notification Address (%s) in category %s.", a, m.Category))
 		if err != nil {
 			return nil, err
 		}
@@ -244,7 +337,7 @@ var textTmpl = template.Must(template.New("text").Parse(`{{.M.Intro}}
 {{.M.LinkText}}: {{.M.Link}}
 
 --
-You receive this as a Notification Address ({{.To}}) in category {{.M.Category}}.
+{{.Footer}}
 `))
 
 var htmlTmpl = htmltemplate.Must(htmltemplate.New("html").Parse(`<!doctype html>
@@ -253,15 +346,16 @@ var htmlTmpl = htmltemplate.Must(htmltemplate.New("html").Parse(`<!doctype html>
 <table style="border-collapse:collapse">{{range .M.Fields}}<tr><td style="color:#6b7280;padding:2px 16px 2px 0">{{index . 0}}</td><td>{{index . 1}}</td></tr>{{end}}</table>
 {{if .M.Quote}}<blockquote style="border-left:3px solid #d1d5db;margin:12px 0;padding:2px 12px;color:#374151">{{.M.Quote}}</blockquote>{{end}}
 <p><a href="{{.M.Link}}" style="color:#2563eb">{{.M.LinkText}}</a><br><span style="color:#6b7280;font-size:12px">{{.M.Link}}</span></p>
-<p style="color:#9ca3af;font-size:12px">You receive this as a Notification Address ({{.To}}) in category {{.M.Category}}.</p>
+<p style="color:#9ca3af;font-size:12px">{{.Footer}}</p>
 </body></html>
 `))
 
-func render(to string, m message) (Mail, error) {
+// render writes m for one recipient; footer says why they receive it.
+func render(to string, m message, footer string) (Mail, error) {
 	data := struct {
-		To string
-		M  message
-	}{to, m}
+		M      message
+		Footer string
+	}{m, footer}
 	var text, html bytes.Buffer
 	if err := textTmpl.Execute(&text, data); err != nil {
 		return Mail{}, err

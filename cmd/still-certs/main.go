@@ -14,6 +14,9 @@ import (
 	"time"
 
 	"github.com/hendrikstill/still-certs/internal/app"
+
+	// Time zones for Digests must work in minimal containers without /usr/share/zoneinfo.
+	_ "time/tzdata"
 )
 
 const usage = `usage: still-certs <command> [flags]

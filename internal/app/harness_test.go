@@ -87,7 +87,7 @@ func newFakeOIDC(t *testing.T, clock *fakeClock) *fakeOIDC {
 
 func (f *fakeOIDC) token(t *testing.T, subject string, groups ...string) string {
 	t.Helper()
-	return f.tokenWithClaims(t, subject, map[string]any{"groups": groups})
+	return f.tokenWithClaims(t, subject, map[string]any{"groups": groups, "email": subject + "@example.corp"})
 }
 
 // tokenWithClaims mints an ID token for subject with additional claims.
