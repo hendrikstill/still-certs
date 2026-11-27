@@ -1,0 +1,3 @@
+# An approved Grant is the proof of domain control
+
+still-certs does not require ACME challenges by default. An ACME Account bound (via a single-use EAB Token) to an approved, unexpired Grant may obtain certificates for any name the Grant covers. HTTP-01 is required only if the Grant asks for it. We chose this because DNS is run by another team (so DNS-01 is not possible) and still-certs cannot always reach workloads (so HTTP-01 does not always work). Domain ownership is instead established once, when IT-Security approves a Grant within a Team's Zones. The remaining risk of a stolen account key is limited by short certificate lifetimes, one Grant per account, and accounts that can be revoked.
