@@ -13,13 +13,15 @@ import (
 	"time"
 
 	"github.com/hendrikstill/still-certs/internal/audit"
+	"github.com/hendrikstill/still-certs/internal/governance"
+	"github.com/hendrikstill/still-certs/internal/policy"
 	"github.com/hendrikstill/still-certs/internal/store"
 )
 
-// Notification Categories.
+// Notification Categories, see policy.Categories.
 const (
 	Decisions = "decisions"
-	Security  = "security"
+	Security  = policy.CategorySecurity
 	Warnings  = "warnings"
 	Failures  = "failures"
 )
@@ -28,7 +30,7 @@ const (
 type grantInfo struct {
 	ID, Team, TeamName string
 	Names              []string
-	Addresses          []string
+	Addresses          []policy.NotificationAddress
 	ExpiresAt          *time.Time
 }
 
@@ -59,65 +61,149 @@ type message struct {
 	Quote    string // a comment or reason, shown verbatim
 	Link     string
 	LinkText string
+	// Once, if set, suppresses the message when one with the same key was created within a day.
+	Once string
+}
+
+// failureNoticeInterval is how often one Machine's failed issuance is reported.
+const failureNoticeInterval = 24 * time.Hour
+
+// eventDetails holds the audit details fields notifications use.
+type eventDetails struct {
+	Comment   string `json:"comment"`
+	Cause     string `json:"cause"`
+	AccountID string `json:"accountId"`
+	KeyID     string `json:"keyId"`
+	EABKeyID  string `json:"eabKeyId"`
+	Reason    any    `json:"reason"`
 }
 
 // route maps an audit event to the deliveries it causes; most events cause none.
 func (n *Notifier) route(ctx context.Context, tx store.DBTX, ev audit.Event) ([]delivery, error) {
-	kind, id, _ := strings.Cut(ev.Subject, ":")
-	var details struct {
-		Comment string `json:"comment"`
+	var d eventDetails
+	json.Unmarshal(ev.Details, &d)
+	m, ok := n.compose(ev, d)
+	if !ok {
+		return nil, nil
 	}
-	json.Unmarshal(ev.Details, &details)
-	switch ev.Action {
-	case "grant.approved", "grant.rejected":
-		if kind != "grant" {
-			return nil, nil
-		}
-		g, err := loadGrant(ctx, tx, id)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		if err != nil {
+	if m.Once != "" {
+		var recent int
+		since := n.clock.Now().Add(-failureNoticeInterval).UnixNano()
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM deliveries WHERE dedupe_key = ? AND created_at > ?`, m.Once, since).Scan(&recent); err != nil {
 			return nil, err
 		}
-		m := message{Category: Decisions, Link: n.cfg.BaseURL + "/#/grant/" + g.ID, LinkText: "Open the Grant", Quote: details.Comment,
-			Fields: [][2]string{{"Names", strings.Join(g.Names, ", ")}, {"Team", g.TeamName}}}
-		if ev.Action == "grant.approved" {
-			m.Subject = "Grant approved: " + shortNames(g.Names)
-			m.Intro = fmt.Sprintf("Your Grant was approved by %s. Machines can now be enrolled with an EAB Token.", actorName(ev.Actor))
-			if g.ExpiresAt != nil {
-				m.Fields = append(m.Fields, [2]string{"Valid until", g.ExpiresAt.Format("2 Jan 2006")})
-			}
-		} else {
-			m.Subject = "Grant rejected: " + shortNames(g.Names)
-			m.Intro = fmt.Sprintf("Your Grant request was rejected by %s.", actorName(ev.Actor))
+		if recent > 0 {
+			return nil, nil
 		}
-		return n.mailAll(g.Addresses, g.ID, m)
 	}
-	return nil, nil
+	kind, id, _ := strings.Cut(ev.Subject, ":")
+	grantID := id
+	if kind == "certificate" {
+		if err := tx.QueryRowContext(ctx, `SELECT grant_id FROM certificates WHERE serial = ?`, id).Scan(&grantID); errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	g, err := loadGrant(ctx, tx, grantID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	m.Subject += ": " + shortNames(g.Names)
+	m.Fields = append([][2]string{{"Names", strings.Join(g.Names, ", ")}, {"Team", g.TeamName}}, m.Fields...)
+	if m.Link == "" {
+		m.Link, m.LinkText = n.link("grant", g.ID), "Open the Grant"
+	}
+	if ev.Action == "grant.approved" && g.ExpiresAt != nil {
+		m.Fields = append(m.Fields, [2]string{"Valid until", g.ExpiresAt.Format("2 Jan 2006")})
+	}
+	return n.mailAll(g.Addresses, g.ID, m)
 }
 
-// mailAll renders m for each address.
-func (n *Notifier) mailAll(addresses []string, grantID string, m message) ([]delivery, error) {
+// compose writes the message for an event about a Grant, its Machines or Certificates.
+// Revocations caused by revoking a Grant or deactivating a Machine are covered by that event's message.
+func (n *Notifier) compose(ev audit.Event, d eventDetails) (message, bool) {
+	who := actorName(ev.Actor)
+	_, subjectID, _ := strings.Cut(ev.Subject, ":")
+	switch ev.Action {
+	case "grant.approved":
+		return message{Category: Decisions, Subject: "Grant approved", Quote: d.Comment,
+			Intro: fmt.Sprintf("Your Grant was approved by %s. Machines can now be enrolled with an EAB Token.", who)}, true
+	case "grant.rejected":
+		return message{Category: Decisions, Subject: "Grant rejected", Quote: d.Comment,
+			Intro: fmt.Sprintf("Your Grant request was rejected by %s.", who)}, true
+	case "grant.revoked":
+		return message{Category: Security, Subject: "Grant revoked", Quote: d.Comment,
+			Intro: fmt.Sprintf("The Grant was revoked by %s. Its Machines were deactivated and can no longer obtain Certificates.", who)}, true
+	case "eab_token.created":
+		return message{Category: Security, Subject: "EAB Token created", Fields: [][2]string{{"EAB key ID", d.KeyID}},
+			Intro: fmt.Sprintf("%s created an EAB Token to enroll a Machine. If you did not expect this, revoke the token.", who)}, true
+	case "acme_account.registered":
+		machine := strings.TrimPrefix(ev.Actor, "acme-account:")
+		return message{Category: Security, Subject: "Machine enrolled", Fields: [][2]string{{"Machine", machine}, {"EAB key ID", d.EABKeyID}},
+			Intro: "A Machine enrolled with an EAB Token. If you did not expect this, deactivate the Machine.", Link: n.link("machine", machine), LinkText: "Open the Machine"}, true
+	case "acme_account.deactivated":
+		if d.Cause != "" {
+			return message{}, false
+		}
+		machine := d.AccountID
+		if machine == "" {
+			machine = strings.TrimPrefix(ev.Actor, "acme-account:")
+		}
+		return message{Category: Security, Subject: "Machine deactivated", Quote: d.Comment, Fields: [][2]string{{"Machine", machine}},
+			Intro: fmt.Sprintf("Machine %s was deactivated by %s. It can no longer obtain Certificates.", machine, who), Link: n.link("machine", machine), LinkText: "Open the Machine"}, true
+	case "certificate.revoked":
+		if d.Cause != "" {
+			return message{}, false
+		}
+		code, _ := d.Reason.(float64)
+		return message{Category: Security, Subject: "Certificate revoked", Fields: [][2]string{{"Serial", subjectID}, {"Reason", governance.ReasonName(int(code))}},
+			Intro: fmt.Sprintf("Certificate %s was revoked by %s.", subjectID, who), Link: n.link("cert", subjectID), LinkText: "Open the Certificate"}, true
+	case "issuance.rejected":
+		machine := strings.TrimPrefix(ev.Actor, "acme-account:")
+		reason, _ := d.Reason.(string)
+		return message{Category: Failures, Subject: "Certificate request rejected", Quote: reason, Fields: [][2]string{{"Machine", machine}},
+			Intro: fmt.Sprintf("Machine %s requested a Certificate that was rejected. It will keep failing until its client configuration is fixed. Further rejections of this Machine are reported at most once a day.", machine),
+			Link:  n.link("machine", machine), LinkText: "Open the Machine", Once: "issuance.rejected:" + machine}, true
+	}
+	return message{}, false
+}
+
+// link deep-links into the console, e.g. link("grant", id) opens the Grant's drawer.
+func (n *Notifier) link(kind, id string) string { return n.cfg.BaseURL + "/#/" + kind + "/" + id }
+
+// mailAll renders m for each address subscribed to its category.
+func (n *Notifier) mailAll(addresses []policy.NotificationAddress, grantID string, m message) ([]delivery, error) {
 	if n.mailer == nil {
 		return nil, nil
 	}
 	var out []delivery
-	for _, a := range addresses {
+	for _, na := range addresses {
+		if !na.Receives(m.Category) {
+			continue
+		}
+		a := na.Address
 		mail, err := render(a, m)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, delivery{channel: channelEmail, recipient: a, category: m.Category, grantID: grantID, subject: mail.Subject, payload: mail})
+		out = append(out, delivery{channel: channelEmail, recipient: a, category: m.Category, grantID: grantID, subject: mail.Subject, dedupeKey: m.Once, payload: mail})
 	}
 	return out, nil
 }
 
 func actorName(actor string) string {
-	if _, name, ok := strings.Cut(actor, ":"); ok {
-		return name
+	kind, name, ok := strings.Cut(actor, ":")
+	switch {
+	case !ok:
+		return actor
+	case kind == "acme-account":
+		return "Machine " + name
 	}
-	return actor
+	return name
 }
 
 // shortNames lists up to two names and counts the rest, for subjects.

@@ -199,11 +199,11 @@ type MemberSeen struct {
 // TeamView is a Team as shown to people.
 type TeamView struct {
 	Team
-	DefaultNotificationAddresses []string     `json:"defaultNotificationAddresses"`
-	Archived                     bool         `json:"archived"`
-	Orphaned                     bool         `json:"orphaned"`
-	LastMemberSeenAt             *time.Time   `json:"lastMemberSeenAt,omitempty"`
-	MembersSeen                  []MemberSeen `json:"membersSeen,omitempty"`
+	DefaultNotificationAddresses []policy.NotificationAddress `json:"defaultNotificationAddresses"`
+	Archived                     bool                         `json:"archived"`
+	Orphaned                     bool                         `json:"orphaned"`
+	LastMemberSeenAt             *time.Time                   `json:"lastMemberSeenAt,omitempty"`
+	MembersSeen                  []MemberSeen                 `json:"membersSeen,omitempty"`
 }
 
 func (s *Service) recordSignIn(ctx context.Context, subject string, teams []string) error {
@@ -232,7 +232,7 @@ func (s *Service) scanTeamView(row scanner) (TeamView, error) {
 		return v, err
 	}
 	v.CreatedAt, v.Archived, v.LastMemberSeenAt = time.Unix(0, created).UTC(), archived.Valid, fromUnix(seen)
-	v.DefaultNotificationAddresses = []string{}
+	v.DefaultNotificationAddresses = []policy.NotificationAddress{}
 	json.Unmarshal([]byte(addrs), &v.DefaultNotificationAddresses)
 	since := v.CreatedAt
 	if v.LastMemberSeenAt != nil {
@@ -291,21 +291,18 @@ func (s *Service) GetTeam(ctx context.Context, p identity.Principal, id string) 
 
 // SetDefaultNotificationAddresses replaces the addresses that prefill new Grant requests of a Team.
 // Existing Grants are not changed.
-func (s *Service) SetDefaultNotificationAddresses(ctx context.Context, p identity.Principal, id string, addresses []string) (TeamView, error) {
+func (s *Service) SetDefaultNotificationAddresses(ctx context.Context, p identity.Principal, id string, addresses []policy.NotificationAddress) (TeamView, error) {
 	if !canRead(p, id) {
 		return TeamView{}, errf(KindNotFound, "team %q not found", id)
 	}
 	if !p.TeamAdminOf(id) && !p.Admin {
 		return TeamView{}, errf(KindForbidden, "only the Team's Team Admins may change its default notification addresses")
 	}
-	addrs := []string{}
-	if len(addresses) > 0 {
-		var err error
-		if addrs, err = policy.NormalizeContacts(addresses); err != nil {
-			return TeamView{}, errf(KindInvalid, "%v", err)
-		}
+	addrs, err := policy.NormalizeAddresses(addresses, true)
+	if err != nil {
+		return TeamView{}, errf(KindInvalid, "%v", err)
 	}
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		if err := activeTeam(ctx, tx, id); err != nil {
 			return err
 		}

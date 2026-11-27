@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"slices"
 	"strings"
@@ -272,10 +273,11 @@ type Grant struct {
 	ExpiresAt   *time.Time `json:"expiresAt,omitempty"`
 	RevokedAt   *time.Time `json:"revokedAt,omitempty"`
 	// CommonName and Organization form the Certificate Subject; every name is also a SAN.
-	CommonName   string      `json:"commonName"`
-	Organization string      `json:"organization,omitempty"`
-	Contacts     []string    `json:"contacts"`
-	Tickets      []TicketRef `json:"tickets"`
+	CommonName   string `json:"commonName"`
+	Organization string `json:"organization,omitempty"`
+	// NotificationAddresses receive the Grant's notifications in the categories they subscribe to.
+	NotificationAddresses []policy.NotificationAddress `json:"notificationAddresses"`
+	Tickets               []TicketRef                  `json:"tickets"`
 	// Justification is why the requester needs the Grant, shown to Approvers.
 	Justification string `json:"justification,omitempty"`
 	// Machines counts the active Machines; LastIssuedAt is the newest Certificate's issuance.
@@ -300,14 +302,14 @@ func (s *Service) ticketRefs(keys []string) []TicketRef {
 func (g Grant) active() bool { return g.Status == GrantApproved }
 
 type GrantRequest struct {
-	Team          string   `json:"team"`
-	Names         []string `json:"names"`
-	Profile       string   `json:"profile"`
-	CommonName    string   `json:"commonName,omitempty"`
-	Organization  string   `json:"organization,omitempty"`
-	Contacts      []string `json:"contacts"`
-	Tickets       []string `json:"tickets,omitempty"`
-	Justification string   `json:"justification,omitempty"`
+	Team                  string                       `json:"team"`
+	Names                 []string                     `json:"names"`
+	Profile               string                       `json:"profile"`
+	CommonName            string                       `json:"commonName,omitempty"`
+	Organization          string                       `json:"organization,omitempty"`
+	NotificationAddresses []policy.NotificationAddress `json:"notificationAddresses"`
+	Tickets               []string                     `json:"tickets,omitempty"`
+	Justification         string                       `json:"justification,omitempty"`
 }
 
 func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req GrantRequest) (Grant, error) {
@@ -331,7 +333,7 @@ func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req Gr
 	if err != nil {
 		return Grant{}, err
 	}
-	contacts, err := policy.NormalizeContacts(req.Contacts)
+	addresses, err := policy.NormalizeAddresses(req.NotificationAddresses, false)
 	if err != nil {
 		return Grant{}, errf(KindInvalid, "%v", err)
 	}
@@ -341,7 +343,7 @@ func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req Gr
 	}
 	now := s.clock.Now()
 	g := Grant{ID: newID("grt_"), Team: req.Team, Names: names, Profile: req.Profile, Status: GrantPending, RequestedBy: p.Subject, CreatedAt: now.UTC(),
-		CommonName: cn, Organization: strings.TrimSpace(req.Organization), Contacts: contacts, Tickets: s.ticketRefs(keys), Justification: strings.TrimSpace(req.Justification)}
+		CommonName: cn, Organization: strings.TrimSpace(req.Organization), NotificationAddresses: addresses, Tickets: s.ticketRefs(keys), Justification: strings.TrimSpace(req.Justification)}
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		prof, err := loadProfile(ctx, tx, req.Profile)
 		if KindOf(err) == KindNotFound {
@@ -371,7 +373,7 @@ func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req Gr
 			return errf(KindInvalid, "organization %q is not allowed by profile %q", g.Organization, prof.Name)
 		}
 		namesJSON, _ := json.Marshal(names)
-		contactsJSON, _ := json.Marshal(contacts)
+		contactsJSON, _ := json.Marshal(addresses)
 		ticketsJSON, _ := json.Marshal(keys)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO grants (id, team, names, profile, status, requested_by, created_at, common_name, organization, contacts, tickets, justification) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			g.ID, g.Team, string(namesJSON), g.Profile, g.Status, g.RequestedBy, unix(now), g.CommonName, g.Organization, string(contactsJSON), string(ticketsJSON), g.Justification); err != nil {
@@ -380,6 +382,51 @@ func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req Gr
 		return s.audit.Append(ctx, tx, userActor(p), "grant.requested", "grant:"+g.ID, req)
 	})
 	return g, err
+}
+
+// SetNotificationCategories changes which categories each of a Grant's Notification Addresses receives.
+// It takes effect immediately; adding or removing addresses needs a Grant Revision.
+func (s *Service) SetNotificationCategories(ctx context.Context, p identity.Principal, id string, addresses []policy.NotificationAddress) (Grant, error) {
+	var g Grant
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if g, err = s.loadGrant(ctx, tx, id); err != nil {
+			return err
+		}
+		if !canRead(p, g.Team) {
+			return errf(KindNotFound, "grant %q not found", id)
+		}
+		if !p.MemberOf(g.Team) {
+			return errf(KindForbidden, "only members of team %q may change its notification categories", g.Team)
+		}
+		next, err := policy.NormalizeAddresses(addresses, false)
+		if err != nil {
+			return errf(KindInvalid, "%v", err)
+		}
+		if !sameAddresses(g.NotificationAddresses, next) {
+			return errf(KindInvalid, "adding or removing notification addresses needs a Grant Revision; only categories can change here")
+		}
+		b, _ := json.Marshal(next)
+		if _, err := tx.ExecContext(ctx, `UPDATE grants SET contacts = ? WHERE id = ?`, string(b), id); err != nil {
+			return err
+		}
+		g.NotificationAddresses = next
+		return s.audit.Append(ctx, tx, userActor(p), "grant.notification_categories_changed", "grant:"+id, map[string]any{"notificationAddresses": next})
+	})
+	return g, err
+}
+
+// sameAddresses reports whether a and b hold the same addresses, ignoring order and categories.
+func sameAddresses(a, b []policy.NotificationAddress) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, x := range a {
+		if !slices.ContainsFunc(b, func(y policy.NotificationAddress) bool { return y.Address == x.Address }) {
+			return false
+		}
+	}
+	return true
 }
 
 // commonName validates the requested CN, defaulting to the first non-wildcard name.
@@ -419,8 +466,8 @@ func (s *Service) scanGrant(row scanner) (Grant, error) {
 		return g, err
 	}
 	json.Unmarshal([]byte(names), &g.Names)
-	g.Contacts = []string{}
-	json.Unmarshal([]byte(contacts), &g.Contacts)
+	g.NotificationAddresses = []policy.NotificationAddress{}
+	json.Unmarshal([]byte(contacts), &g.NotificationAddresses)
 	var keys []string
 	json.Unmarshal([]byte(tickets), &keys)
 	g.Tickets = s.ticketRefs(keys)
@@ -912,16 +959,33 @@ func (s *Service) authorize(ctx context.Context, db store.DBTX, accountID string
 
 // AuthorizeOrder validates an order's identifiers and returns them normalized.
 func (s *Service) AuthorizeOrder(ctx context.Context, accountID string, names []string) ([]string, error) {
-	_, _, out, err := s.authorize(ctx, s.db, accountID, names)
-	return out, err
+	g, _, out, err := s.authorize(ctx, s.db, accountID, names)
+	return out, s.auditRejection(ctx, accountID, g.ID, names, err)
+}
+
+// auditRejection records a request the Machine's client must fix (names or CSR outside its Grant
+// or Profile) as issuance.rejected, and returns err.
+func (s *Service) auditRejection(ctx context.Context, accountID, grantID string, names []string, err error) error {
+	if kind := KindOf(err); grantID == "" || (kind != KindRejectedIdentifier && kind != KindBadCSR) {
+		return err
+	}
+	if aerr := s.inTx(ctx, func(tx *sql.Tx) error {
+		return s.audit.Append(ctx, tx, accountActor(accountID), "issuance.rejected", "grant:"+grantID,
+			map[string]any{"accountId": accountID, "names": names, "reason": err.Error()})
+	}); aerr != nil {
+		slog.Error("audit issuance.rejected", "account", accountID, "err", aerr)
+	}
+	return err
 }
 
 // Issue signs a certificate for the account. record runs inside the issuing transaction with the new
 // serial (the ACME order claims itself there); if it fails, nothing is persisted or returned.
 func (s *Service) Issue(ctx context.Context, accountID string, names []string, csrDER []byte, order Order, origin Origin, record func(tx store.DBTX, serial string) error) (*x509.Certificate, error) {
 	var cert *x509.Certificate
+	var grantID string
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		g, prof, names, err := s.authorize(ctx, tx, accountID, names)
+		grantID = g.ID
 		if err != nil {
 			return err
 		}
@@ -957,7 +1021,7 @@ func (s *Service) Issue(ctx context.Context, accountID string, names []string, c
 		return s.audit.Append(ctx, tx, accountActor(accountID), "certificate.issued", "certificate:"+serial,
 			map[string]any{"grantId": g.ID, "names": names, "notAfter": cert.NotAfter, "profile": prof.Name})
 	})
-	return cert, err
+	return cert, s.auditRejection(ctx, accountID, grantID, names, err)
 }
 
 func SerialString(n *big.Int) string { return fmt.Sprintf("%x", n) }
@@ -994,7 +1058,7 @@ func scanCert(row scanner) (Certificate, error) {
 		return c, err
 	}
 	if revoked.Valid {
-		c.Reason = reasonName(reason)
+		c.Reason = ReasonName(reason)
 	}
 	json.Unmarshal([]byte(names), &c.Names)
 	c.NotBefore, c.NotAfter, c.RevokedAt = time.Unix(0, nb).UTC(), time.Unix(0, na).UTC(), fromUnix(revoked)
@@ -1108,7 +1172,8 @@ var revocationReasons = map[string]int{
 	"superseded": 4, "cessationOfOperation": 5, "certificateHold": 6, "privilegeWithdrawn": 9, "aACompromise": 10,
 }
 
-func reasonName(code int) string {
+// ReasonName returns the RFC 5280 CRLReason name of code.
+func ReasonName(code int) string {
 	for name, c := range revocationReasons {
 		if c == code && name != "" {
 			if code == 0 {
@@ -1181,7 +1246,7 @@ func (s *Service) revokeCert(ctx context.Context, serial string, reason int, act
 			return errf(KindConflict, "certificate is already revoked")
 		}
 		now := s.clock.Now().UTC()
-		c.RevokedAt, c.Reason = &now, reasonName(reason)
+		c.RevokedAt, c.Reason = &now, ReasonName(reason)
 		if _, err := tx.ExecContext(ctx, `UPDATE certificates SET revoked_at = ?, reason = ? WHERE serial = ?`, unix(now), reason, c.Serial); err != nil {
 			return err
 		}

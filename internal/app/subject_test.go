@@ -36,10 +36,10 @@ func TestGrantSubjectAndMetadataAreRecordedAndIssued(t *testing.T) {
 
 	var g struct {
 		grant
-		CommonName    string   `json:"commonName"`
-		Organization  string   `json:"organization"`
-		Justification string   `json:"justification"`
-		Contacts      []string `json:"contacts"`
+		CommonName    string                `json:"commonName"`
+		Organization  string                `json:"organization"`
+		Justification string                `json:"justification"`
+		Addresses     []notificationAddress `json:"notificationAddresses"`
 		Tickets       []struct {
 			Key string `json:"key"`
 			URL string `json:"url"`
@@ -47,12 +47,12 @@ func TestGrantSubjectAndMetadataAreRecordedAndIssued(t *testing.T) {
 	}
 	e.call(e.member("shop"), "POST", "/api/v1/grants", map[string]any{
 		"team": "shop", "profile": "shop-web",
-		"names":         []string{"www.shop.corp", "api.shop.corp"},
-		"commonName":    "api.shop.corp",
-		"organization":  "Example Shop GmbH",
-		"contacts":      []string{"ops@shop.corp", "Lead@Shop.corp"},
-		"tickets":       []string{"shop-123"},
-		"justification": "Checkout API goes public",
+		"names":                 []string{"www.shop.corp", "api.shop.corp"},
+		"commonName":            "api.shop.corp",
+		"organization":          "Example Shop GmbH",
+		"notificationAddresses": []string{"ops@shop.corp", "Lead@Shop.corp"},
+		"tickets":               []string{"shop-123"},
+		"justification":         "Checkout API goes public",
 	}, http.StatusCreated, &g)
 	if g.Justification != "Checkout API goes public" {
 		t.Errorf("justification %q", g.Justification)
@@ -60,8 +60,8 @@ func TestGrantSubjectAndMetadataAreRecordedAndIssued(t *testing.T) {
 	if g.CommonName != "api.shop.corp" || g.Organization != "Example Shop GmbH" {
 		t.Errorf("subject CN=%q O=%q", g.CommonName, g.Organization)
 	}
-	if !slices.Equal(g.Contacts, []string{"ops@shop.corp", "lead@shop.corp"}) {
-		t.Errorf("contacts %v", g.Contacts)
+	if len(g.Addresses) != 2 || g.Addresses[0].Address != "ops@shop.corp" || g.Addresses[1].Address != "lead@shop.corp" {
+		t.Errorf("notification addresses %v", g.Addresses)
 	}
 	if len(g.Tickets) != 1 || g.Tickets[0].Key != "SHOP-123" || g.Tickets[0].URL != "https://jira.example.corp/browse/SHOP-123" {
 		t.Errorf("tickets %+v", g.Tickets)
@@ -99,7 +99,7 @@ func TestGrantRequestsViolatingSubjectContactOrTicketRulesAreRejected(t *testing
 	valid := func() map[string]any {
 		return map[string]any{
 			"team": "shop", "profile": "shop-web", "names": []string{"www.shop.corp"},
-			"organization": "Example Corp", "contacts": []string{"ops@shop.corp"}, "tickets": []string{"SHOP-1"},
+			"organization": "Example Corp", "notificationAddresses": []string{"ops@shop.corp"}, "tickets": []string{"SHOP-1"},
 		}
 	}
 	e.call(e.member("shop"), "POST", "/api/v1/grants", valid(), http.StatusCreated, nil)
@@ -107,11 +107,17 @@ func TestGrantRequestsViolatingSubjectContactOrTicketRulesAreRejected(t *testing
 	cases := map[string]func(m map[string]any){
 		"CN not among names":       func(m map[string]any) { m["commonName"] = "api.shop.corp" },
 		"organization not allowed": func(m map[string]any) { m["organization"] = "Evil Inc" },
-		"no contacts":              func(m map[string]any) { delete(m, "contacts") },
-		"invalid e-mail":           func(m map[string]any) { m["contacts"] = []string{"not-an-email"} },
-		"malformed ticket key":     func(m map[string]any) { m["tickets"] = []string{"123"} },
-		"ticket required":          func(m map[string]any) { delete(m, "tickets") },
-		"name outside suffixes":    func(m map[string]any) { m["names"] = []string{"www.blog.corp"} },
+		"no addresses":             func(m map[string]any) { delete(m, "notificationAddresses") },
+		"invalid e-mail":           func(m map[string]any) { m["notificationAddresses"] = []string{"not-an-email"} },
+		"unknown category": func(m map[string]any) {
+			m["notificationAddresses"] = []map[string]any{{"address": "ops@shop.corp", "categories": []string{"gossip"}}}
+		},
+		"category reaching nobody": func(m map[string]any) {
+			m["notificationAddresses"] = []map[string]any{{"address": "ops@shop.corp", "categories": []string{"decisions", "warnings"}}}
+		},
+		"malformed ticket key":  func(m map[string]any) { m["tickets"] = []string{"123"} },
+		"ticket required":       func(m map[string]any) { delete(m, "tickets") },
+		"name outside suffixes": func(m map[string]any) { m["names"] = []string{"www.blog.corp"} },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {

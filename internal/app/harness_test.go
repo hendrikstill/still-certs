@@ -293,7 +293,7 @@ func (e *env) zone(name, team string) {
 
 // grantReq is a minimal valid Grant request body.
 func grantReq(team, profile string, names ...string) map[string]any {
-	return map[string]any{"team": team, "names": names, "profile": profile, "contacts": []string{team + "-ops@example.corp"}}
+	return map[string]any{"team": team, "names": names, "profile": profile, "notificationAddresses": []string{team + "-ops@example.corp"}}
 }
 
 func (e *env) requestGrant(team, profile string, names ...string) grant {

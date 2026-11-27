@@ -75,6 +75,9 @@
   .seg button { height: 28px; border: 0; background: transparent; color: var(--text-2); padding: 0 10px; border-radius: 6px; font-size: 13px; }
   .seg button.on { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
   table { width: 100%; border-collapse: collapse; }
+  table.addrs th, table.addrs td { padding: 4px 6px; border-bottom: 1px solid var(--border); background: none; }
+  table.addrs .c { text-align: center; width: 1%; }
+  table.addrs input.mono { width: 100%; min-width: 200px; }
   th { text-align: left; font-size: 12px; font-weight: 600; color: var(--text-2); padding: 9px 16px; background: #fafbfc; border-bottom: 1px solid var(--border); white-space: nowrap; }
   td { padding: var(--row-pad) 16px; border-bottom: 1px solid var(--border); vertical-align: middle; }
   .drawer th, .drawer td { padding-left: 8px; padding-right: 8px; }
@@ -317,7 +320,9 @@ const ACTIONS = { "grant.requested": "requested Grant", "grant.approved": "appro
   "certificate.issued": "issued certificate", "certificate.revoked": "revoked certificate", "acme_account.registered": "registered Machine",
   "acme_account.deactivated": "deactivated Machine", "acme_account.labelled": "labelled Machine", "acme_account.key_changed": "rolled over the Machine's account key",
   "eab_token.created": "created EAB Token", "eab_token.revoked": "revoked EAB Token", "zone.assigned": "assigned Zone", "profile.created": "created Profile",
-  "team.registered": "registered Team", "team.archived": "archived Team", "team.default_addresses_changed": "changed Default Notification Addresses of Team", "team.updated": "changed Team" };
+  "team.registered": "registered Team", "team.archived": "archived Team", "team.default_addresses_changed": "changed Default Notification Addresses of Team", "team.updated": "changed Team",
+  "grant.notification_categories_changed": "changed notification categories of Grant", "issuance.rejected": "was refused a certificate under Grant",
+  "notification.failed": "gave up delivering a notification about" };
 const CRL_REASONS = ["unspecified", "keyCompromise", "cACompromise", "affiliationChanged", "superseded", "cessationOfOperation", "certificateHold", "", "removeFromCRL", "privilegeWithdrawn", "aACompromise"];
 function evDetails(e) {
   const d = e.details || {}, out = [];
@@ -328,7 +333,10 @@ function evDetails(e) {
   if (Array.isArray(d.names)) out.push(d.names.join(", "));
   if (d.reason !== undefined && e.action === "certificate.revoked") { const r = typeof d.reason === "number" ? CRL_REASONS[d.reason] : d.reason; out.push(REASON_LABEL[r] || r); }
   if (d.cause) out.push(d.cause);
-  if (Array.isArray(d.addresses)) out.push(d.addresses.join(", ") || "none");
+  if (Array.isArray(d.addresses)) out.push(d.addresses.map(addrText).join("; ") || "none");
+  if (Array.isArray(d.notificationAddresses)) out.push(d.notificationAddresses.map(addrText).join("; "));
+  if (e.action === "issuance.rejected" && d.reason) out.push(d.reason);
+  if (e.action === "notification.failed") out.push(`${d.channel} to ${d.recipient}: ${d.error}`);
   return out.filter(Boolean).join(" · ");
 }
 const REASON_LABEL = { unspecified: "Unspecified", keyCompromise: "Key compromise", cACompromise: "CA compromise", affiliationChanged: "Affiliation changed", superseded: "Superseded",
@@ -343,6 +351,38 @@ const inZone = (name, zone) => name === zone || name.endsWith("." + zone);
 const ownerOf = (name, except) => S.zones.filter(z => z.name !== except && inZone(name.replace(/^\*\./, ""), z.name)).sort((a, b) => b.name.length - a.name.length)[0];
 const activeGrantsOf = (profile) => S.grants.filter(g => g.profile === profile && g.status === "approved");
 const teamContacts = (team) => teamOf(team)?.addresses || [];
+// Notification Categories; Security is always on for a Grant's Notification Addresses.
+const CATS = [["decisions", "Decisions", "Grant approved or rejected"], ["security", "Security", "Revocations, enrollments, EAB Tokens. Always on."],
+  ["warnings", "Warnings", "Expiry and overdue renewals"], ["failures", "Failures", "Rejected certificate requests"]];
+const catName = (c) => (CATS.find(x => x[0] === c) || [c, c])[1];
+const asAddr = (a) => typeof a === "string" ? { address: a, categories: CATS.map(c => c[0]) } : { address: a.address, categories: [...(a.categories || [])] };
+const addrText = (a) => { a = asAddr(a); return `${a.address} (${a.categories.map(catName).join(", ")})`; };
+const copyAddrs = (list) => list.map(asAddr);
+// addrProblems validates an address list like the server does; empty is allowed only if optional.
+function addrProblems(list, optional) {
+  const used = list.filter(a => a.address.trim()), out = [], bad = used.filter(a => !isEmail(a.address.trim()));
+  if (bad.length) out.push(`Not an e-mail address: ${bad.map(a => a.address).join(", ")}`);
+  if (!used.length) return optional ? out : [...out, "Add at least one notification address."];
+  const missing = CATS.filter(([c]) => c !== "security" && !used.some(a => a.categories.includes(c))).map(c => c[1]);
+  if (missing.length) out.push(`Every category must reach an address. Nobody receives: ${missing.join(", ")}.`);
+  return out;
+}
+const addrBody = (list) => list.filter(a => a.address.trim()).map(a => ({ address: a.address.trim(), categories: a.categories }));
+// addrEditor edits the address list held by addrList(k); with fixed, only categories can change.
+const addrList = (k) => k === "rq" ? rq.addrs : modal.arg.v;
+function addrEditor(k, fixed) {
+  const list = addrList(k);
+  return `<table class="addrs"><tr><th>Address</th>${CATS.map(([c, n, d]) => `<th class="c" title="${esc(d)}">${n}</th>`).join("")}${fixed ? "" : "<th></th>"}</tr>
+    ${list.map((a, i) => `<tr><td>${fixed ? `<span class="mono">${esc(a.address)}</span>` : `<input class="mono" value="${esc(a.address)}" placeholder="team@example.corp" oninput="addrSet('${k}',${i},this.value)">`}</td>
+      ${CATS.map(([c]) => `<td class="c"><input type="checkbox" aria-label="${catName(c)} for ${esc(a.address)}" ${c === "security" || a.categories.includes(c) ? "checked" : ""} ${c === "security" ? "disabled" : ""} onchange="addrToggle('${k}',${i},'${c}',this.checked)"></td>`).join("")}
+      ${fixed ? "" : `<td class="c"><button class="ghost" title="Remove" onclick="addrDel('${k}',${i})">${ic("x")}</button></td>`}</tr>`).join("")}</table>
+    ${fixed ? "" : `<button style="margin-top:8px" onclick="addrAdd('${k}')">${ic("plus")}Add address</button>`}`;
+}
+const addrChanged = (k, full) => k === "rq" ? (full ? render() : renderRq()) : full ? render() : null;
+function addrSet(k, i, v) { addrList(k)[i].address = v; addrChanged(k); }
+function addrToggle(k, i, c, on) { const a = addrList(k)[i]; a.categories = on ? [...new Set([...a.categories, c])] : a.categories.filter(x => x !== c); addrChanged(k); }
+function addrAdd(k) { addrList(k).push({ address: "", categories: CATS.map(c => c[0]) }); addrChanged(k, true); }
+function addrDel(k, i) { addrList(k).splice(i, 1); addrChanged(k, true); }
 function toast(msg, err) {
   const t = document.getElementById("toast"); t.innerHTML = ic(err ? "alert" : "check") + esc(msg); t.className = err ? "err" : ""; t.style.display = "flex";
   clearTimeout(toast.h); toast.h = setTimeout(() => t.style.display = "none", err ? 7000 : 2600);
@@ -388,7 +428,7 @@ const mapProfile = (p) => ({ name: p.name, desc: p.description || "", keyAlgorit
   suffixes: p.allowedSuffixes || [], orgs: p.organizations || [] });
 const mapGrant = (g) => ({ id: g.id, team: g.team, names: g.names || [], profile: g.profile, status: g.status, by: g.requestedBy, decidedBy: g.decidedBy || "", comment: g.comment || "",
   created: dt(g.createdAt), approved: dt(g.approvedAt), decided: dt(g.decidedAt), revoked: dt(g.revokedAt), expires: dt(g.expiresAt), cn: g.commonName || "", org: g.organization || "",
-  contacts: g.contacts || [], tickets: g.tickets || [], justification: g.justification || "", machines: g.machines || 0, lastIssued: dt(g.lastIssuedAt) });
+  addrs: (g.notificationAddresses || []).map(asAddr), tickets: g.tickets || [], justification: g.justification || "", machines: g.machines || 0, lastIssued: dt(g.lastIssuedAt) });
 const clientName = (ua) => { const m = /^([\w.-]+)\/([\w.-]+)/.exec(ua || ""); return m ? `${m[1]} ${m[2]}` : (ua || "").split(" ")[0] || "ACME client"; };
 const mapAccount = (a) => ({ id: a.id, grantId: a.grantId, team: a.team, status: a.status, created: dt(a.enrolledAt), enrolledBy: a.enrolledBy || "", eab: a.eabKeyId || "",
   tokenAt: dt(a.eabCreatedAt), thumb: a.thumbprint || "", jwk: a.jwk || null, contact: (a.contact || []).map(c => c.replace(/^mailto:/, "")), lastSeen: dt(a.lastSeenAt), ip: a.lastIp || "",
@@ -396,7 +436,7 @@ const mapAccount = (a) => ({ id: a.id, grantId: a.grantId, team: a.team, status:
 const mapCert = (c) => ({ serial: c.serial, grant: c.grantId, acc: c.accountId, team: c.team || "", names: c.names || [], nb: dt(c.notBefore), na: dt(c.notAfter), revoked: dt(c.revokedAt),
   reason: c.reason || "" });
 const mapTeam = (t) => ({ id: t.id, name: t.displayName || t.id, memberGroup: t.memberGroup || "", adminGroup: t.adminGroup || "", created: dt(t.createdAt),
-  addresses: t.defaultNotificationAddresses || [], archived: !!t.archived, orphaned: !!t.orphaned, lastSeen: dt(t.lastMemberSeenAt) });
+  addresses: (t.defaultNotificationAddresses || []).map(asAddr), archived: !!t.archived, orphaned: !!t.orphaned, lastSeen: dt(t.lastMemberSeenAt) });
 const mapEvent = (e) => ({ ...e, t: dt(e.time) });
 
 async function load() {
@@ -531,9 +571,14 @@ const A = {
     const r = await post("/teams", { id: t.id.trim(), displayName: t.displayName.trim(), memberGroup: t.memberGroup.trim(), adminGroup: t.adminGroup.trim() });
     modal = null; await reload(); drawer = { kind: "team", id: r.id }; render(); toast(`Team ${r.displayName} registered`);
   }),
-  setTeamAddresses: (id, text) => act(async () => {
-    const addresses = lines(text), bad = addresses.filter(m => !isEmail(m));
-    if (bad.length) throw new Error(`Not an e-mail address: ${bad.join(", ")}`);
+  setGrantCategories: (id, list) => act(async () => {
+    const errs = addrProblems(list); if (errs.length) throw new Error(errs.join(" "));
+    await api(`/grants/${encodeURIComponent(id)}/notification-addresses`, { method: "PATCH", body: { notificationAddresses: addrBody(list) } });
+    modal = null; await reload(); toast("Notification categories saved");
+  }),
+  setTeamAddresses: (id, list) => act(async () => {
+    const errs = addrProblems(list, true); if (errs.length) throw new Error(errs.join(" "));
+    const addresses = addrBody(list);
     await api(`/teams/${encodeURIComponent(id)}/notification-addresses`, { method: "PUT", body: { addresses } }); modal = null; await reload(); toast("Default Notification Addresses saved");
   }),
   updateTeam: (id, t) => act(async () => {
@@ -557,7 +602,7 @@ const A = {
     ed = null; page = "profiles"; await reload(); toast(`Profile ${p.name} created`);
   }),
   request: () => act(async () => {
-    const body = { team: rq.team, names: [...new Set(sfx(rq.names.toLowerCase()))], profile: rq.profile, contacts: lines(rq.contacts), tickets: parseTickets(rq.tickets), justification: rq.justification.trim() };
+    const body = { team: rq.team, names: [...new Set(sfx(rq.names.toLowerCase()))], profile: rq.profile, notificationAddresses: addrBody(rq.addrs), tickets: parseTickets(rq.tickets), justification: rq.justification.trim() };
     if (rqCn()) body.commonName = rqCn();
     if (rq.org) body.organization = rq.org;
     const g = await post("/grants", body);
@@ -612,6 +657,8 @@ function unusedEAB(g) {
       ${canRevokeEAB(g) ? `<button class="danger" onclick="openModal('revokeEAB',{grantId:'${jsq(g.id)}',keyId:'${jsq(t.keyId)}'})">${ic("ban")}Revoke</button>` : ""}</div>`).join("");
 }
 
+const addrRows = (list) => list.map(a => `<div>${esc(a.address)} <span class="faint" style="font-size:12px">${a.categories.map(catName).join(" · ")}</span></div>`).join("") || '<span class="faint">None</span>';
+const canEditCats = (g) => me().teams.includes(g.team) && g.status !== "revoked" && g.status !== "rejected";
 function grantDrawer(id) {
   const g = grant(id);
   if (!g) return loadingDrawer(id, "This Grant does not exist or you may not see it.");
@@ -620,7 +667,7 @@ function grantDrawer(id) {
     <div class="section-t">Details</div>
     <dl class="kv"><dt>Team</dt><dd>${link("team", g.team, teamName(g.team))}</dd><dt>Profile</dt><dd>${link("profile", g.profile)} ${prof ? `<span class="faint">${esc(prof.keys)} · ${prof.cert}</span>` : ""}</dd>
       <dt>Subject</dt><dd class="mono" style="font-size:12.5px">${esc(subjectOf(g.cn, g.org))}</dd>
-      <dt>Notifications</dt><dd>${g.contacts.map(esc).join("<br>") || '<span class="faint">None</span>'}</dd>
+      <dt>Notifications</dt><dd>${addrRows(g.addrs)}${canEditCats(g) ? `<a href="#" class="lnk" style="font-size:12.5px" onclick="openModal('grantCategories',{id:'${jsq(g.id)}',v:copyAddrs(grant('${jsq(g.id)}').addrs)});return false">Change categories</a>` : ""}</dd>
       <dt>${esc(TICKETS.system)}</dt><dd>${g.tickets.length ? tickets(g.tickets) : '<span class="faint">No ticket linked</span>'}</dd>
       <dt>Requested</dt><dd>${esc(g.by)}, ${ago(g.created)} <span class="faint">(${fmtT(g.created)})</span></dd>${g.justification ? `<dt>Justification</dt><dd>${esc(g.justification)}</dd>` : ""}
       ${g.decidedBy || g.decided ? `<dt>Decided</dt><dd>${esc(g.decidedBy || "-")}${g.decided ? `, ${ago(g.decided)} <span class="faint">(${fmtT(g.decided)})</span>` : ""}</dd>` : ""}${g.comment ? `<dt>Comment</dt><dd>${esc(g.comment)}</dd>` : ""}
@@ -753,7 +800,7 @@ function teamDrawer(id) {
       <dt>Zones</dt><dd>${zones.length ? chips(zones.map(z => z.name)) : '<span class="faint">None</span>'}</dd><dt>Active Grants</dt><dd>${grants.length ? grants.map(g => link("grant", g.id, g.names[0] || g.id)).join(", ") : '<span class="faint">None</span>'}</dd></dl>
     ${canRegisterTeams() && !t.archived ? `<button style="margin-top:10px" onclick="openModal('editTeam',{id:'${jsq(t.id)}'})">${ic("edit")}Edit Team</button>` : ""}
     <div class="section-t">Default Notification Addresses</div>
-    ${t.addresses.length ? t.addresses.map(m => `<div class="list-row">${esc(m)}</div>`).join("") : '<div class="faint">None. New Grant requests start without addresses.</div>'}
+    ${t.addresses.length ? t.addresses.map(a => `<div class="list-row">${esc(a.address)} <span class="faint" style="font-size:12px">${a.categories.map(catName).join(" · ")}</span></div>`).join("") : '<div class="faint">None. New Grant requests start without addresses.</div>'}
     <div class="hint" style="margin-top:6px">Prefill the Notification Addresses of new Grant requests. Changing them does not change existing Grants.</div>
     ${isTeamAdmin(t.id) && !t.archived ? `<button style="margin-top:10px" onclick="openModal('teamAddresses',{id:'${jsq(t.id)}'})">${ic("edit")}Edit addresses</button>` : ""}
     <div class="section-t">Members seen (${seen.length})</div>
@@ -833,10 +880,14 @@ const MODALS = {
     ${f("adminGroup", 'Team Admin group <span class="faint" style="font-weight:400">(optional)</span>', "Entra ID object ID or Keycloak group path", "Team Admins maintain the Default Notification Addresses. Must differ from the member group.", "mono")}
     <div class="hint" style="margin-top:10px">The Team ID cannot be changed.</div>${errHtml()}</div>
     <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button class="primary" onclick="A.updateTeam('${jsq(arg.id)}', modal.arg)">${ic("check")}Save</button></div>`; },
-  teamAddresses: (arg) => { if (arg.v === undefined) arg.v = teamContacts(arg.id).join("\n"); return head("Default Notification Addresses", `<div class="muted" style="font-size:13px">Team ${esc(teamName(arg.id))}</div>`) + `<div class="drawer-body">
-    <label>E-mail addresses</label><textarea style="height:110px" placeholder="team@example.corp" oninput="modal.arg.v=this.value" autofocus>${esc(arg.v)}</textarea>
-    <div class="hint">One per line. Prefill new Grant requests; existing Grants keep their addresses. Prefer a shared mailbox.</div>${errHtml()}</div>
+  teamAddresses: (arg) => { if (arg.v === undefined) arg.v = copyAddrs(teamContacts(arg.id)); return head("Default Notification Addresses", `<div class="muted" style="font-size:13px">Team ${esc(teamName(arg.id))}</div>`) + `<div class="drawer-body">
+    ${addrEditor("modal")}
+    <div class="hint" style="margin-top:8px">Prefill new Grant requests with these addresses and categories; existing Grants keep theirs. Prefer a shared mailbox.</div>${errHtml()}</div>
     <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button class="primary" onclick="A.setTeamAddresses('${jsq(arg.id)}', modal.arg.v)">${ic("check")}Save</button></div>`; },
+  grantCategories: (arg) => head("Notification categories", `<div class="muted" style="font-size:13px">${esc(grant(arg.id)?.names.join(", ") || arg.id)}</div>`) + `<div class="drawer-body">
+    ${addrEditor("modal", true)}
+    <div class="hint" style="margin-top:8px">Takes effect immediately. Adding or removing an address needs a Grant Revision approved by IT-Security.</div>${errHtml()}</div>
+    <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button class="primary" onclick="A.setGrantCategories('${jsq(arg.id)}', modal.arg.v)">${ic("check")}Save</button></div>`,
   archiveTeam: (id) => { const z = S.zones.filter(x => x.team === id).length, g = S.grants.filter(x => x.team === id && (x.status === "approved" || x.status === "pending")).length;
     return head("Archive Team", `<div class="muted" style="font-size:13px">${esc(teamName(id))} <span class="mono faint">${esc(id)}</span></div>`) + `<div class="drawer-body">
     <p class="muted">An archived Team can no longer request Grants or own Zones. It is never deleted, so its history stays resolvable.</p>
@@ -844,7 +895,7 @@ const MODALS = {
     <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button ${redBtn} onclick="A.archiveTeam('${jsq(id)}')">Archive Team</button></div>`; },
   eab: ({ id, tok }) => {
     // The HMAC key is never written into the examples, so copying or screen-sharing them doesn't leak it.
-    const g = grant(id), dir = location.origin + "/acme/directory", kid = tok.keyId, hmac = tok.hmacKey, email = g.contacts[0] || "ops@example.corp";
+    const g = grant(id), dir = location.origin + "/acme/directory", kid = tok.keyId, hmac = tok.hmacKey, email = g.addrs[0]?.address || "ops@example.corp";
     const q = (n) => n.startsWith("*") ? `'${n}'` : n, slug = (g.names[0] || g.id).replace(/^\*\./, "wildcard-").replace(/[^a-z0-9-]/g, "-");
     const snippets = {
       certbot: `# paste the HMAC key when prompted; it stays out of your shell history\nread -rs EAB_HMAC_KEY\ncertbot certonly --server ${dir} \\\n  --eab-kid ${kid} --eab-hmac-key "$EAB_HMAC_KEY" \\\n  --email ${email} --agree-tos --no-eff-email \\\n  --standalone ${g.names.map(n => "-d " + q(n)).join(" ")}`,
@@ -1079,12 +1130,12 @@ const editorPage = () => formPage(["closeEditor()", "Certificate Profiles"], "Ne
 
 // ---------- request Grant (full page) ----------
 let rq = null;
-function newRq() { const p = S.profiles[0], t = me().teams[0]; return { team: t, names: "", profile: p?.name || "", justification: "", tickets: "", cn: "", org: p?.orgs[0] || "", contacts: teamContacts(t).join("\n") }; }
+function newRq() { const p = S.profiles[0], t = me().teams[0]; return { team: t, names: "", profile: p?.name || "", justification: "", tickets: "", cn: "", org: p?.orgs[0] || "", addrs: copyAddrs(teamContacts(t)) }; }
 function openRequest() { rq = newRq(); page = "requestGrant"; closeAll(); }
 function leaveRequest() { rq = null; page = "grants"; closeAll(); }
 function setRq(k, val, full) {
   rq[k] = val;
-  if (k === "team") rq.contacts = teamContacts(val).join("\n");
+  if (k === "team") { rq.addrs = copyAddrs(teamContacts(val)); full = true; }
   if (k === "profile") { const p = profOf(val); if (!p.orgs.includes(rq.org)) rq.org = p.orgs[0] || ""; }
   full ? render() : renderRq();
 }
@@ -1117,9 +1168,8 @@ function renderRq() {
   const tks = parseTickets(rq.tickets), badT = tks.filter(k => !ticketOk(k));
   if (TICKETS.required && !tks.length) errs.push(`Link at least one ${TICKETS.system} ticket.`);
   if (badT.length) errs.push(`Not a ${TICKETS.system} key: ${badT.join(", ")} (expected e.g. SHOP-123)`);
-  const mails = lines(rq.contacts), bad = mails.filter(m => !isEmail(m));
-  if (!mails.length) errs.push("Add at least one notification address.");
-  if (bad.length) errs.push(`Not an e-mail address: ${bad.join(", ")}`);
+  const mails = rq.addrs.filter(a => a.address.trim()).map(a => ({ address: a.address.trim(), categories: CATS.map(c => c[0]).filter(c => c === "security" || a.categories.includes(c)) }));
+  errs.push(...addrProblems(rq.addrs));
   const cn = rqCn(), cnEl = document.getElementById("rqCn");
   if (cnEl) cnEl.innerHTML = rqValid().length ? rqValid().map(n => `<option ${n === cn ? "selected" : ""}>${esc(n)}</option>`).join("") : `<option value="">${rows.some(r => r.st !== "err") ? "No CN (wildcards only)" : "Enter a valid name first"}</option>`;
   el.innerHTML = `<div class="sum"><div class="sum-t">Names (${rows.length})</div>
@@ -1128,7 +1178,7 @@ function renderRq() {
       <div class="pv mono" style="font-size:12.5px">${esc(cn || rq.org ? subjectOf(cn, rq.org) : "...")}</div>
       <div class="faint" style="font-size:12px;margin-top:6px">Issuer: ${esc(CA.issuing?.name || "the Issuing CA")}. Every name above is also a SAN.</div></div>
     <div class="sum"><div class="sum-t">Notifications (${mails.length})</div>
-      ${mails.map(m => `<div class="nrow ${isEmail(m) ? "ok" : "err"}">${ic(isEmail(m) ? "check" : "alert")}<div>${esc(m)}</div></div>`).join("") || `<div class="faint" style="font-size:13px">No addresses yet.</div>`}
+      ${mails.map(a => `<div class="nrow ${isEmail(a.address) ? "ok" : "err"}">${ic(isEmail(a.address) ? "check" : "alert")}<div>${esc(a.address)} <span class="faint">${a.categories.map(catName).join(" · ")}</span></div></div>`).join("") || `<div class="faint" style="font-size:13px">No addresses yet.</div>`}
       <div class="faint" style="font-size:12px;margin-top:6px">Approval decision, expiry warnings, failed renewals and revocations.</div></div>
     ${tks.length ? `<div class="sum"><div class="sum-t">${esc(TICKETS.system)} (${tks.length})</div>${tks.map(k => ticketOk(k) ? `<div class="nrow ok">${ic("check")}<div>${ticketLink(k)}${ticketUrl(k) ? `<div class="m faint">${esc(ticketUrl(k))}</div>` : ""}</div></div>` : `<div class="nrow err">${ic("alert")}<div><span class="chip">${esc(k)}</span><div class="m">Not a valid key</div></div></div>`).join("")}</div>` : ""}
     <div class="sum"><div class="sum-t">What happens next</div><ol class="next"><li>IT-Security reviews the request. One approval is needed.</li>
@@ -1149,8 +1199,9 @@ function requestPage() {
       <div class="row2"><div><label>Common Name (CN)</label><select id="rqCn" onchange="setRq('cn', this.value)"></select><div class="hint">One of the names above. Wildcards cannot be the CN.</div></div>
         <div><label>Organization (O)</label><select onchange="setRq('org', this.value)">${prof && prof.orgs.length ? prof.orgs.map(o => `<option ${o === rq.org ? "selected" : ""}>${esc(o)}</option>`).join("") : `<option value="">No Organization</option>`}</select><div class="hint">${prof ? `Allowed by Profile ${esc(prof.name)}.` : ""}</div></div></div></div>
     <div class="form-sec"><div class="form-sec-t">Notifications</div>
-      <label>E-mail addresses</label><textarea style="height:76px" placeholder="team@example.corp" oninput="setRq('contacts', this.value)">${esc(rq.contacts)}</textarea>
-      <div class="hint">One per line, at least one. Prefilled from Team ${esc(teamName(rq.team))}'s Default Notification Addresses${teamContacts(rq.team).length ? "" : " (none set yet)"}. Use a shared mailbox, not only personal addresses.</div></div>
+      <div class="form-sec-d">Who hears about this Grant. Every category must reach at least one address; Security always reaches all.</div>
+      ${addrEditor("rq")}
+      <div class="hint">Prefilled from Team ${esc(teamName(rq.team))}'s Default Notification Addresses${teamContacts(rq.team).length ? "" : " (none set yet)"}. Use a shared mailbox, not only personal addresses.</div></div>
     <div class="form-sec"><div class="form-sec-t">Justification</div>
       <label>What is this for?</label><textarea placeholder="e.g. New GitLab instance for the platform team, replaces git-old" oninput="setRq('justification', this.value)">${esc(rq.justification)}</textarea>
       <div class="hint">Shown to IT-Security with the request.</div>

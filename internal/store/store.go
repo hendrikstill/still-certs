@@ -181,6 +181,9 @@ var migrations = []string{
 		sent_at INTEGER
 	 );
 	 CREATE INDEX deliveries_due ON deliveries (status, next_attempt_at);`,
+	// dedupe_key limits repeated notices, e.g. one failed-issuance notice per Machine per day.
+	`ALTER TABLE deliveries ADD COLUMN dedupe_key TEXT NOT NULL DEFAULT '';
+	 CREATE INDEX deliveries_dedupe ON deliveries (dedupe_key, created_at) WHERE dedupe_key != '';`,
 }
 
 func migrate(db *sql.DB) error {

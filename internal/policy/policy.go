@@ -114,23 +114,71 @@ func (p Profile) AllowsName(name string) bool {
 	return slices.ContainsFunc(p.AllowedSuffixes, func(s string) bool { return n == s || strings.HasSuffix(n, "."+s) })
 }
 
-// NormalizeContacts lower-cases, de-duplicates and validates notification e-mail addresses.
-func NormalizeContacts(raw []string) ([]string, error) {
-	out := []string{}
-	for _, c := range raw {
-		c = strings.ToLower(strings.TrimSpace(c))
-		if c == "" {
+// Notification Categories, in display order. Security cannot be unsubscribed.
+var Categories = []string{"decisions", "security", "warnings", "failures"}
+
+const CategorySecurity = "security"
+
+// NotificationAddress is an e-mail address and the Notification Categories it receives.
+type NotificationAddress struct {
+	Address    string   `json:"address"`
+	Categories []string `json:"categories"`
+}
+
+// UnmarshalJSON also accepts a plain address string, meaning all categories.
+func (a *NotificationAddress) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		*a = NotificationAddress{Address: s, Categories: Categories}
+		return nil
+	}
+	type plain NotificationAddress
+	return json.Unmarshal(b, (*plain)(a))
+}
+
+// Receives reports whether the address subscribes to category.
+func (a NotificationAddress) Receives(category string) bool {
+	return slices.Contains(a.Categories, category)
+}
+
+// NormalizeAddresses lower-cases, de-duplicates and validates addresses, adds Security to every address
+// and requires every category to reach at least one address. An empty list is allowed only if optional.
+func NormalizeAddresses(raw []NotificationAddress, optional bool) ([]NotificationAddress, error) {
+	out := []NotificationAddress{}
+	for _, a := range raw {
+		addr := strings.ToLower(strings.TrimSpace(a.Address))
+		if addr == "" {
 			continue
 		}
-		if a, err := mail.ParseAddress(c); err != nil || a.Address != c || !strings.Contains(c[strings.IndexByte(c, '@'):], ".") {
-			return nil, fmt.Errorf("invalid e-mail address %q", c)
+		if m, err := mail.ParseAddress(addr); err != nil || m.Address != addr || !strings.Contains(addr[strings.IndexByte(addr, '@'):], ".") {
+			return nil, fmt.Errorf("invalid e-mail address %q", addr)
 		}
-		if !slices.Contains(out, c) {
-			out = append(out, c)
+		for _, c := range a.Categories {
+			if !slices.Contains(Categories, c) {
+				return nil, fmt.Errorf("unknown notification category %q for %s, use %v", c, addr, Categories)
+			}
 		}
+		if slices.ContainsFunc(out, func(o NotificationAddress) bool { return o.Address == addr }) {
+			continue
+		}
+		cats := []string{}
+		for _, c := range Categories {
+			if c == CategorySecurity || slices.Contains(a.Categories, c) {
+				cats = append(cats, c)
+			}
+		}
+		out = append(out, NotificationAddress{Address: addr, Categories: cats})
 	}
 	if len(out) == 0 {
+		if optional {
+			return out, nil
+		}
 		return nil, fmt.Errorf("at least one notification e-mail address is required")
+	}
+	for _, c := range Categories {
+		if !slices.ContainsFunc(out, func(a NotificationAddress) bool { return a.Receives(c) }) {
+			return nil, fmt.Errorf("notification category %s must reach at least one address", c)
+		}
 	}
 	return out, nil
 }

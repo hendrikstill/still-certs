@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -99,11 +100,11 @@ func TestTeamAdminIsAMemberAndMayRevokeTheTeamsGrants(t *testing.T) {
 }
 
 type teamView struct {
-	ID                           string   `json:"id"`
-	DisplayName                  string   `json:"displayName"`
-	DefaultNotificationAddresses []string `json:"defaultNotificationAddresses"`
-	Archived                     bool     `json:"archived"`
-	Orphaned                     bool     `json:"orphaned"`
+	ID                           string                `json:"id"`
+	DisplayName                  string                `json:"displayName"`
+	DefaultNotificationAddresses []notificationAddress `json:"defaultNotificationAddresses"`
+	Archived                     bool                  `json:"archived"`
+	Orphaned                     bool                  `json:"orphaned"`
 	MembersSeen                  []struct {
 		Subject    string    `json:"subject"`
 		LastSeenAt time.Time `json:"lastSeenAt"`
@@ -121,13 +122,22 @@ func TestTeamAdminMaintainsDefaultNotificationAddresses(t *testing.T) {
 	e := newEnv(t)
 	e.team("shop")
 	path := "/api/v1/teams/shop/notification-addresses"
-	addrs := map[string]any{"addresses": []string{"shop-ops@example.corp", "Shop-Lead@Example.corp"}}
+	addrs := map[string]any{"addresses": []any{
+		"shop-ops@example.corp",
+		map[string]any{"address": "Shop-Lead@Example.corp", "categories": []string{"warnings"}},
+	}}
 	e.call(e.member("shop"), "PUT", path, addrs, http.StatusForbidden, nil)
 	e.call(e.teamAdmin("shop"), "PUT", path, map[string]any{"addresses": []string{"nope"}}, http.StatusUnprocessableEntity, nil)
+	e.call(e.teamAdmin("shop"), "PUT", path, map[string]any{"addresses": []any{map[string]any{"address": "a@shop.corp", "categories": []string{"warnings"}}}}, http.StatusUnprocessableEntity, nil)
 	e.call(e.teamAdmin("shop"), "PUT", path, addrs, http.StatusOK, nil)
-	if got := e.teamView(e.member("shop"), "shop").DefaultNotificationAddresses; !slices.Equal(got, []string{"shop-ops@example.corp", "shop-lead@example.corp"}) {
-		t.Errorf("default addresses %v", got)
+	want := []notificationAddress{
+		{"shop-ops@example.corp", []string{"decisions", "security", "warnings", "failures"}},
+		{"shop-lead@example.corp", []string{"security", "warnings"}},
 	}
+	if got := e.teamView(e.member("shop"), "shop").DefaultNotificationAddresses; !reflect.DeepEqual(got, want) {
+		t.Errorf("default addresses %+v, want %+v", got, want)
+	}
+	e.call(e.teamAdmin("shop"), "PUT", path, map[string]any{"addresses": []string{}}, http.StatusOK, nil)
 	e.call(e.member("blog"), "GET", "/api/v1/teams/shop", nil, http.StatusNotFound, nil)
 }
 

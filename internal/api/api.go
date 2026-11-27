@@ -42,6 +42,7 @@ func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log) 
 	a.handle("GET /api/v1/grants/queues", a.grantQueues)
 	a.handle("POST /api/v1/grants/bulk", a.bulkGrants)
 	a.handle("GET /api/v1/grants/{id}", a.getGrant)
+	a.handle("PATCH /api/v1/grants/{id}/notification-addresses", a.setNotificationCategories)
 	a.handle("POST /api/v1/grants/{id}/approve", a.approveGrant)
 	a.handle("POST /api/v1/grants/{id}/reject", a.rejectGrant)
 	a.handle("POST /api/v1/grants/{id}/revoke", a.revokeGrant)
@@ -191,7 +192,7 @@ func (a *API) getTeam(r *http.Request, p identity.Principal) (int, any, error) {
 
 func (a *API) setTeamAddresses(r *http.Request, p identity.Principal) (int, any, error) {
 	var body struct {
-		Addresses []string `json:"addresses"`
+		Addresses []policy.NotificationAddress `json:"addresses"`
 	}
 	if err := decode(r, &body); err != nil {
 		return 0, nil, err
@@ -286,6 +287,17 @@ func (a *API) rejectGrant(r *http.Request, p identity.Principal) (int, any, erro
 		return 0, nil, err
 	}
 	g, err := a.gov.RejectGrant(r.Context(), p, r.PathValue("id"), d)
+	return http.StatusOK, g, err
+}
+
+func (a *API) setNotificationCategories(r *http.Request, p identity.Principal) (int, any, error) {
+	var body struct {
+		Addresses []policy.NotificationAddress `json:"notificationAddresses"`
+	}
+	if err := decode(r, &body); err != nil {
+		return 0, nil, err
+	}
+	g, err := a.gov.SetNotificationCategories(r.Context(), p, r.PathValue("id"), body.Addresses)
 	return http.StatusOK, g, err
 }
 

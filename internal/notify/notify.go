@@ -96,6 +96,7 @@ func (n *Notifier) tick(ctx context.Context) {
 // delivery is one message to one recipient, rendered when its event is routed.
 type delivery struct {
 	channel, recipient, category, grantID, subject string
+	dedupeKey                                      string
 	payload                                        any
 }
 
@@ -125,8 +126,8 @@ func (n *Notifier) fanOut(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO deliveries (id, event_seq, channel, recipient, category, grant_id, subject, payload, status, created_at, next_attempt_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, newID(), ev.Seq, d.channel, d.recipient, d.category, d.grantID, d.subject, string(p), statusPending, now, now); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO deliveries (id, event_seq, channel, recipient, category, grant_id, subject, payload, status, created_at, next_attempt_at, dedupe_key)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, newID(), ev.Seq, d.channel, d.recipient, d.category, d.grantID, d.subject, string(p), statusPending, now, now, d.dedupeKey); err != nil {
 				return err
 			}
 		}
