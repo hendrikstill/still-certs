@@ -74,17 +74,18 @@ const (
 )
 
 type Service struct {
-	db     *sql.DB
-	audit  *audit.Log
-	clock  clock.Clock
-	sealer *seal.Sealer
-	ca     *ca.CA
-	crlURL string
-	eabTTL time.Duration
+	db      *sql.DB
+	audit   *audit.Log
+	clock   clock.Clock
+	sealer  *seal.Sealer
+	ca      *ca.CA
+	crlURL  string
+	eabTTL  time.Duration
+	tickets policy.TicketSystem
 }
 
-func New(db *sql.DB, log *audit.Log, c clock.Clock, s *seal.Sealer, authority *ca.CA, crlURL string) *Service {
-	return &Service{db: db, audit: log, clock: c, sealer: s, ca: authority, crlURL: crlURL, eabTTL: DefaultEABTokenTTL}
+func New(db *sql.DB, log *audit.Log, c clock.Clock, s *seal.Sealer, authority *ca.CA, crlURL string, tickets policy.TicketSystem) *Service {
+	return &Service{db: db, audit: log, clock: c, sealer: s, ca: authority, crlURL: crlURL, eabTTL: DefaultEABTokenTTL, tickets: tickets}
 }
 
 func (s *Service) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
@@ -155,6 +156,28 @@ func loadProfile(ctx context.Context, db store.DBTX, name string) (policy.Profil
 		return prof, err
 	}
 	return prof, json.Unmarshal([]byte(spec), &prof)
+}
+
+// ListProfiles returns all Certificate Profiles; every authenticated user may read them.
+func (s *Service) ListProfiles(ctx context.Context) ([]policy.Profile, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT spec FROM profiles ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []policy.Profile{}
+	for rows.Next() {
+		var spec string
+		var prof policy.Profile
+		if err := rows.Scan(&spec); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(spec), &prof); err != nil {
+			return nil, err
+		}
+		out = append(out, prof)
+	}
+	return out, rows.Err()
 }
 
 // ---- Zones ----
@@ -239,14 +262,37 @@ type Grant struct {
 	CreatedAt   time.Time  `json:"createdAt"`
 	ApprovedAt  *time.Time `json:"approvedAt,omitempty"`
 	ExpiresAt   *time.Time `json:"expiresAt,omitempty"`
+	// CommonName and Organization form the Certificate Subject; every name is also a SAN.
+	CommonName   string      `json:"commonName"`
+	Organization string      `json:"organization,omitempty"`
+	Contacts     []string    `json:"contacts"`
+	Tickets      []TicketRef `json:"tickets"`
+}
+
+// TicketRef is a ticket key with its deep link into the configured ticket system.
+type TicketRef struct {
+	Key string `json:"key"`
+	URL string `json:"url,omitempty"`
+}
+
+func (s *Service) ticketRefs(keys []string) []TicketRef {
+	out := []TicketRef{}
+	for _, k := range keys {
+		out = append(out, TicketRef{Key: k, URL: s.tickets.Link(k)})
+	}
+	return out
 }
 
 func (g Grant) active() bool { return g.Status == GrantApproved }
 
 type GrantRequest struct {
-	Team    string   `json:"team"`
-	Names   []string `json:"names"`
-	Profile string   `json:"profile"`
+	Team         string   `json:"team"`
+	Names        []string `json:"names"`
+	Profile      string   `json:"profile"`
+	CommonName   string   `json:"commonName,omitempty"`
+	Organization string   `json:"organization,omitempty"`
+	Contacts     []string `json:"contacts"`
+	Tickets      []string `json:"tickets,omitempty"`
 }
 
 func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req GrantRequest) (Grant, error) {
@@ -266,9 +312,22 @@ func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req Gr
 			names = append(names, n)
 		}
 	}
+	cn, err := commonName(req.CommonName, names)
+	if err != nil {
+		return Grant{}, err
+	}
+	contacts, err := policy.NormalizeContacts(req.Contacts)
+	if err != nil {
+		return Grant{}, errf(KindInvalid, "%v", err)
+	}
+	keys, err := s.tickets.NormalizeKeys(req.Tickets)
+	if err != nil {
+		return Grant{}, errf(KindInvalid, "%v", err)
+	}
 	now := s.clock.Now()
-	g := Grant{ID: newID("grt_"), Team: req.Team, Names: names, Profile: req.Profile, Status: GrantPending, RequestedBy: p.Subject, CreatedAt: now.UTC()}
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
+	g := Grant{ID: newID("grt_"), Team: req.Team, Names: names, Profile: req.Profile, Status: GrantPending, RequestedBy: p.Subject, CreatedAt: now.UTC(),
+		CommonName: cn, Organization: strings.TrimSpace(req.Organization), Contacts: contacts, Tickets: s.ticketRefs(keys)}
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		prof, err := loadProfile(ctx, tx, req.Profile)
 		if KindOf(err) == KindNotFound {
 			return errf(KindInvalid, "%v", err)
@@ -286,10 +345,21 @@ func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req Gr
 			if owner, ok := policy.ZoneOwner(zones, n); !ok || owner != req.Team {
 				return errf(KindInvalid, "name %s is outside the Zones of team %q", n, req.Team)
 			}
+			if !prof.AllowsName(n) {
+				return errf(KindInvalid, "name %s is outside the allowed suffixes %v of profile %q", n, prof.AllowedSuffixes, prof.Name)
+			}
+		}
+		switch {
+		case g.Organization == "" && len(prof.Organizations) > 0:
+			return errf(KindInvalid, "profile %q requires an Organization, one of %v", prof.Name, prof.Organizations)
+		case g.Organization != "" && !slices.Contains(prof.Organizations, g.Organization):
+			return errf(KindInvalid, "organization %q is not allowed by profile %q", g.Organization, prof.Name)
 		}
 		namesJSON, _ := json.Marshal(names)
-		if _, err := tx.ExecContext(ctx, `INSERT INTO grants (id, team, names, profile, status, requested_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			g.ID, g.Team, string(namesJSON), g.Profile, g.Status, g.RequestedBy, unix(now)); err != nil {
+		contactsJSON, _ := json.Marshal(contacts)
+		ticketsJSON, _ := json.Marshal(keys)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO grants (id, team, names, profile, status, requested_by, created_at, common_name, organization, contacts, tickets) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			g.ID, g.Team, string(namesJSON), g.Profile, g.Status, g.RequestedBy, unix(now), g.CommonName, g.Organization, string(contactsJSON), string(ticketsJSON)); err != nil {
 			return err
 		}
 		return s.audit.Append(ctx, tx, userActor(p), "grant.requested", "grant:"+g.ID, req)
@@ -297,13 +367,30 @@ func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req Gr
 	return g, err
 }
 
+// commonName validates the requested CN, defaulting to the first non-wildcard name.
+func commonName(requested string, names []string) (string, error) {
+	if strings.TrimSpace(requested) == "" {
+		for _, n := range names {
+			if !policy.IsWildcard(n) {
+				return n, nil
+			}
+		}
+		return "", nil
+	}
+	cn, err := policy.NormalizeName(requested)
+	if err != nil || policy.IsWildcard(cn) || !slices.Contains(names, cn) {
+		return "", errf(KindInvalid, "common name %q must be one of the Grant's non-wildcard names", requested)
+	}
+	return cn, nil
+}
+
 func (s *Service) loadGrant(ctx context.Context, db store.DBTX, id string) (Grant, error) {
 	var g Grant
-	var names string
+	var names, contacts, tickets string
 	var created int64
 	var approved, expires sql.NullInt64
-	err := db.QueryRowContext(ctx, `SELECT id, team, names, profile, status, requested_by, decided_by, comment, created_at, approved_at, expires_at FROM grants WHERE id = ?`, id).
-		Scan(&g.ID, &g.Team, &names, &g.Profile, &g.Status, &g.RequestedBy, &g.DecidedBy, &g.Comment, &created, &approved, &expires)
+	err := db.QueryRowContext(ctx, `SELECT id, team, names, profile, status, requested_by, decided_by, comment, created_at, approved_at, expires_at, common_name, organization, contacts, tickets FROM grants WHERE id = ?`, id).
+		Scan(&g.ID, &g.Team, &names, &g.Profile, &g.Status, &g.RequestedBy, &g.DecidedBy, &g.Comment, &created, &approved, &expires, &g.CommonName, &g.Organization, &contacts, &tickets)
 	if err == sql.ErrNoRows {
 		return g, errf(KindNotFound, "grant %q not found", id)
 	}
@@ -311,6 +398,11 @@ func (s *Service) loadGrant(ctx context.Context, db store.DBTX, id string) (Gran
 		return g, err
 	}
 	json.Unmarshal([]byte(names), &g.Names)
+	g.Contacts = []string{}
+	json.Unmarshal([]byte(contacts), &g.Contacts)
+	var keys []string
+	json.Unmarshal([]byte(tickets), &keys)
+	g.Tickets = s.ticketRefs(keys)
 	g.CreatedAt = time.Unix(0, created).UTC()
 	g.ApprovedAt, g.ExpiresAt = fromUnix(approved), fromUnix(expires)
 	if g.Status == GrantApproved && g.ExpiresAt != nil && !s.clock.Now().Before(*g.ExpiresAt) {
@@ -328,6 +420,38 @@ func (s *Service) GetGrant(ctx context.Context, p identity.Principal, id string)
 		return Grant{}, errf(KindNotFound, "grant %q not found", id)
 	}
 	return g, nil
+}
+
+// ListGrants returns the Grants the principal may read, newest first, optionally filtered by status.
+func (s *Service) ListGrants(ctx context.Context, p identity.Principal, status string) ([]Grant, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM grants ORDER BY created_at DESC, id`)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := []Grant{}
+	for _, id := range ids {
+		g, err := s.loadGrant(ctx, s.db, id)
+		if err != nil {
+			return nil, err
+		}
+		if canRead(p, g.Team) && (status == "" || g.Status == status) {
+			out = append(out, g)
+		}
+	}
+	return out, nil
 }
 
 type Decision struct {
@@ -668,7 +792,11 @@ func (s *Service) Issue(ctx context.Context, accountID string, names []string, c
 		if v := policy.EvaluateCSR(prof, csr, names); len(v) > 0 {
 			return errf(KindBadCSR, "%s", strings.Join(v, "; "))
 		}
-		cert, err = s.ca.Issue(ca.IssueRequest{PublicKey: csr.PublicKey, Names: names, NotBefore: s.clock.Now().UTC().Truncate(time.Second), Lifetime: time.Duration(prof.CertificateLifetime), CRLURL: s.crlURL})
+		cn := g.CommonName
+		if !slices.Contains(names, cn) {
+			cn = names[0]
+		}
+		cert, err = s.ca.Issue(ca.IssueRequest{PublicKey: csr.PublicKey, Names: names, CommonName: cn, Organization: g.Organization, NotBefore: s.clock.Now().UTC().Truncate(time.Second), Lifetime: time.Duration(prof.CertificateLifetime), CRLURL: s.crlURL})
 		if err != nil {
 			return err
 		}

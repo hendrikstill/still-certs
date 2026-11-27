@@ -11,9 +11,7 @@ func TestGrantNamesMustLieInTeamsMostSpecificZone(t *testing.T) {
 	e.zone("corp", "platform")
 	e.zone("shop.corp", "shop")
 
-	req := func(team string, names ...string) map[string]any {
-		return map[string]any{"team": team, "names": names, "profile": "web"}
-	}
+	req := func(team string, names ...string) map[string]any { return grantReq(team, "web", names...) }
 	e.call(e.member("shop"), "POST", "/api/v1/grants", req("shop", "www.shop.corp"), http.StatusCreated, nil)
 	// shop.corp is nested in corp, but belongs to shop: platform may not claim names in it.
 	e.call(e.member("platform"), "POST", "/api/v1/grants", req("platform", "api.shop.corp"), http.StatusUnprocessableEntity, nil)
@@ -43,7 +41,7 @@ func TestOnlyITSecurityApprovesGrantsAndNeverTheirOwn(t *testing.T) {
 	// An IT-Security member who is also in the team requests a Grant: they may not approve it themselves.
 	both := e.oidc.token(t, "ivy", approverGroup, teamPrefix+"shop")
 	var own grant
-	e.call(both, "POST", "/api/v1/grants", map[string]any{"team": "shop", "names": []string{"api.shop.corp"}, "profile": "web"}, http.StatusCreated, &own)
+	e.call(both, "POST", "/api/v1/grants", grantReq("shop", "web", "api.shop.corp"), http.StatusCreated, &own)
 	e.call(both, "POST", "/api/v1/grants/"+own.ID+"/approve", nil, http.StatusForbidden, nil)
 
 	// Pending Grants cannot be used for enrollment.
@@ -57,7 +55,7 @@ func TestWildcardsNeedAProfileThatAllowsThem(t *testing.T) {
 		Name: "wild", KeyAlgorithms: []keyRule{{"ECDSA", 256}}, AllowWildcards: true,
 	}, http.StatusCreated, nil)
 	e.zone("shop.corp", "shop")
-	e.call(e.member("shop"), "POST", "/api/v1/grants", map[string]any{"team": "shop", "names": []string{"*.shop.corp"}, "profile": "web"}, http.StatusUnprocessableEntity, nil)
+	e.call(e.member("shop"), "POST", "/api/v1/grants", grantReq("shop", "web", "*.shop.corp"), http.StatusUnprocessableEntity, nil)
 	g := e.approve(e.requestGrant("shop", "wild", "*.shop.corp").ID)
 
 	c := e.enroll("shop", g.ID)
@@ -85,6 +83,6 @@ func TestWildcardMayNotCoverAnotherTeamsZone(t *testing.T) {
 	e.zone("corp", "platform")
 	e.zone("shop.corp", "shop")
 	// *.corp would be valid for shop.corp, which belongs to shop.
-	e.call(e.member("platform"), "POST", "/api/v1/grants", map[string]any{"team": "platform", "names": []string{"*.corp"}, "profile": "wild"}, http.StatusUnprocessableEntity, nil)
-	e.call(e.member("shop"), "POST", "/api/v1/grants", map[string]any{"team": "shop", "names": []string{"*.shop.corp"}, "profile": "wild"}, http.StatusCreated, nil)
+	e.call(e.member("platform"), "POST", "/api/v1/grants", grantReq("platform", "wild", "*.corp"), http.StatusUnprocessableEntity, nil)
+	e.call(e.member("shop"), "POST", "/api/v1/grants", grantReq("shop", "wild", "*.shop.corp"), http.StatusCreated, nil)
 }

@@ -9,6 +9,8 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"net/mail"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -49,6 +51,11 @@ type Profile struct {
 	CertificateLifetime Duration  `json:"certificateLifetime"`
 	GrantLifetime       Duration  `json:"grantLifetime"`
 	AllowWildcards      bool      `json:"allowWildcards"`
+	Description         string    `json:"description"`
+	// AllowedSuffixes constrains Grant names to these domains; empty means no constraint beyond Zones.
+	AllowedSuffixes []string `json:"allowedSuffixes"`
+	// Organizations lists the Subject Organizations a Grant may choose; empty means no Organization.
+	Organizations []string `json:"organizations"`
 }
 
 // Normalize applies defaults and validates the Profile.
@@ -76,7 +83,110 @@ func (p *Profile) Normalize() error {
 	if p.CertificateLifetime < 0 || p.GrantLifetime < 0 {
 		return fmt.Errorf("lifetimes must be positive")
 	}
+	p.Description = strings.TrimSpace(p.Description)
+	suffixes := []string{}
+	for _, raw := range p.AllowedSuffixes {
+		n, err := NormalizeName(raw)
+		if err != nil || IsWildcard(n) {
+			return fmt.Errorf("invalid allowed suffix %q", raw)
+		}
+		if !slices.Contains(suffixes, n) {
+			suffixes = append(suffixes, n)
+		}
+	}
+	p.AllowedSuffixes = suffixes
+	orgs := []string{}
+	for _, o := range p.Organizations {
+		if o = strings.TrimSpace(o); o != "" && !slices.Contains(orgs, o) {
+			orgs = append(orgs, o)
+		}
+	}
+	p.Organizations = orgs
 	return nil
+}
+
+// AllowsName reports whether name lies within the Profile's allowed suffixes.
+func (p Profile) AllowsName(name string) bool {
+	if len(p.AllowedSuffixes) == 0 {
+		return true
+	}
+	n := strings.TrimPrefix(name, "*.")
+	return slices.ContainsFunc(p.AllowedSuffixes, func(s string) bool { return n == s || strings.HasSuffix(n, "."+s) })
+}
+
+// NormalizeContacts lower-cases, de-duplicates and validates notification e-mail addresses.
+func NormalizeContacts(raw []string) ([]string, error) {
+	out := []string{}
+	for _, c := range raw {
+		c = strings.ToLower(strings.TrimSpace(c))
+		if c == "" {
+			continue
+		}
+		if a, err := mail.ParseAddress(c); err != nil || a.Address != c || !strings.Contains(c[strings.IndexByte(c, '@'):], ".") {
+			return nil, fmt.Errorf("invalid e-mail address %q", c)
+		}
+		if !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("at least one notification e-mail address is required")
+	}
+	return out, nil
+}
+
+// TicketSystem links Grants to an external ticket tracker such as Jira.
+type TicketSystem struct {
+	System      string `json:"system" yaml:"system"`
+	URLTemplate string `json:"urlTemplate" yaml:"urlTemplate"` // e.g. https://jira.example.corp/browse/{key}
+	KeyPattern  string `json:"keyPattern" yaml:"keyPattern"`
+	Required    bool   `json:"required" yaml:"required"`
+}
+
+// Validate checks that the key pattern compiles.
+func (t TicketSystem) Validate() error {
+	_, err := regexp.Compile(t.KeyPattern)
+	return err
+}
+
+// NormalizeKeys upper-cases, de-duplicates and validates ticket keys.
+func (t TicketSystem) NormalizeKeys(raw []string) ([]string, error) {
+	re, err := regexp.Compile(t.KeyPattern)
+	if err != nil {
+		return nil, err
+	}
+	out := []string{}
+	for _, k := range raw {
+		k = strings.ToUpper(strings.TrimSpace(k))
+		if k == "" {
+			continue
+		}
+		if strings.ContainsAny(k, " /?#") || !re.MatchString(k) {
+			return nil, fmt.Errorf("invalid ticket key %q", k)
+		}
+		if !slices.Contains(out, k) {
+			out = append(out, k)
+		}
+	}
+	if t.Required && len(out) == 0 {
+		return nil, fmt.Errorf("a %s ticket is required", t.label())
+	}
+	return out, nil
+}
+
+func (t TicketSystem) label() string {
+	if t.System == "" {
+		return "change"
+	}
+	return t.System
+}
+
+// Link returns the deep link for key, or "" if no URL template is configured.
+func (t TicketSystem) Link(key string) string {
+	if t.URLTemplate == "" {
+		return ""
+	}
+	return strings.ReplaceAll(t.URLTemplate, "{key}", key)
 }
 
 // NormalizeName lower-cases a DNS name and validates its syntax. A leading "*." label is allowed.

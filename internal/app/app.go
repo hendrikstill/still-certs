@@ -21,8 +21,10 @@ import (
 	"github.com/hendrikstill/still-certs/internal/clock"
 	"github.com/hendrikstill/still-certs/internal/governance"
 	"github.com/hendrikstill/still-certs/internal/identity"
+	"github.com/hendrikstill/still-certs/internal/policy"
 	"github.com/hendrikstill/still-certs/internal/seal"
 	"github.com/hendrikstill/still-certs/internal/store"
+	"github.com/hendrikstill/still-certs/internal/ui"
 )
 
 type Config struct {
@@ -34,7 +36,11 @@ type Config struct {
 	KeyEncryptionKey []byte     `yaml:"-"`
 	OIDC             OIDCConfig `yaml:"oidc"`
 	CA               CAConfig   `yaml:"ca"`
+	// Tickets configures deep links from Grants to a ticket system such as Jira.
+	Tickets TicketConfig `yaml:"tickets"`
 }
+
+type TicketConfig = policy.TicketSystem
 
 type OIDCConfig struct {
 	Issuer          string   `yaml:"issuer"`
@@ -106,6 +112,9 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, errors.New("externalURL is required")
 	}
 	base := strings.TrimSuffix(cfg.ExternalURL, "/")
+	if err := cfg.Tickets.Validate(); err != nil {
+		return nil, fmt.Errorf("tickets.keyPattern: %w", err)
+	}
 	sealer, err := seal.New(cfg.KeyEncryptionKey)
 	if err != nil {
 		return nil, err
@@ -123,7 +132,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("oidc: %w", err)
 	}
 	log := audit.New(a.db, a.clock)
-	a.gov = governance.New(a.db, log, a.clock, sealer, a.ca, base+"/crl")
+	a.gov = governance.New(a.db, log, a.clock, sealer, a.ca, base+"/crl", cfg.Tickets)
 
 	mux := http.NewServeMux()
 	mux.Handle("/acme/", acme.New(a.gov, a.db, a.clock, base))
@@ -131,6 +140,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	mux.HandleFunc("GET /crl", a.crl)
 	mux.HandleFunc("GET /ca/root.pem", a.rootPEM)
 	mux.HandleFunc("GET /ca/issuing.pem", a.issuingPEM)
+	mux.Handle("/", ui.New(ui.Config{Issuer: cfg.OIDC.Issuer, ClientID: cfg.OIDC.ClientID, Tickets: cfg.Tickets}))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
 	a.handler = mux
 	return a, nil

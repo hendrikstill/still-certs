@@ -25,9 +25,12 @@ type handlerFunc func(r *http.Request, p identity.Principal) (int, any, error)
 
 func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log) *API {
 	a := &API{gov: gov, auth: auth, audit: log, mux: http.NewServeMux()}
+	a.handle("GET /api/v1/me", a.me)
+	a.handle("GET /api/v1/profiles", a.listProfiles)
 	a.handle("POST /api/v1/profiles", a.createProfile)
 	a.handle("POST /api/v1/zones", a.assignZone)
 	a.handle("GET /api/v1/zones", a.listZones)
+	a.handle("GET /api/v1/grants", a.listGrants)
 	a.handle("POST /api/v1/grants", a.requestGrant)
 	a.handle("GET /api/v1/grants/{id}", a.getGrant)
 	a.handle("POST /api/v1/grants/{id}/approve", a.approveGrant)
@@ -96,6 +99,32 @@ func decode(r *http.Request, v any) error {
 		return errBadBody
 	}
 	return nil
+}
+
+type me struct {
+	Subject  string   `json:"subject"`
+	Teams    []string `json:"teams"`
+	Approver bool     `json:"approver"`
+	Auditor  bool     `json:"auditor"`
+	Admin    bool     `json:"admin"`
+}
+
+func (a *API) me(r *http.Request, p identity.Principal) (int, any, error) {
+	teams := p.Teams
+	if teams == nil {
+		teams = []string{}
+	}
+	return http.StatusOK, me{p.Subject, teams, p.Approver, p.Auditor, p.Admin}, nil
+}
+
+func (a *API) listProfiles(r *http.Request, p identity.Principal) (int, any, error) {
+	profs, err := a.gov.ListProfiles(r.Context())
+	return http.StatusOK, profs, err
+}
+
+func (a *API) listGrants(r *http.Request, p identity.Principal) (int, any, error) {
+	gs, err := a.gov.ListGrants(r.Context(), p, r.URL.Query().Get("status"))
+	return http.StatusOK, gs, err
 }
 
 func (a *API) createProfile(r *http.Request, p identity.Principal) (int, any, error) {

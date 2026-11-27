@@ -105,5 +105,43 @@ func Open(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if err := migrate(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
 	return db, nil
+}
+
+// migrations evolve databases created by earlier versions; user_version counts the applied ones.
+// Append only, never edit.
+var migrations = []string{
+	`ALTER TABLE grants ADD COLUMN common_name TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE grants ADD COLUMN organization TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE grants ADD COLUMN contacts TEXT NOT NULL DEFAULT '[]';
+	 ALTER TABLE grants ADD COLUMN tickets TEXT NOT NULL DEFAULT '[]';`,
+}
+
+func migrate(db *sql.DB) error {
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	for i := version; i < len(migrations); i++ {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(migrations[i]); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, i+1)); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -96,11 +96,13 @@ func Generate(commonName string, now time.Time) (*Hierarchy, error) {
 
 // IssueRequest is a policy-approved request for a server Certificate.
 type IssueRequest struct {
-	PublicKey crypto.PublicKey
-	Names     []string
-	NotBefore time.Time
-	Lifetime  time.Duration
-	CRLURL    string
+	PublicKey    crypto.PublicKey
+	Names        []string
+	CommonName   string
+	Organization string
+	NotBefore    time.Time
+	Lifetime     time.Duration
+	CRLURL       string
 }
 
 func (c *CA) Issue(req IssueRequest) (*x509.Certificate, error) {
@@ -110,7 +112,7 @@ func (c *CA) Issue(req IssueRequest) (*x509.Certificate, error) {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          randomSerial(),
-		Subject:               pkix.Name{CommonName: req.Names[0]},
+		Subject:               subject(req),
 		DNSNames:              req.Names,
 		NotBefore:             req.NotBefore,
 		NotAfter:              req.NotBefore.Add(req.Lifetime),
@@ -124,6 +126,17 @@ func (c *CA) Issue(req IssueRequest) (*x509.Certificate, error) {
 		return nil, err
 	}
 	return x509.ParseCertificate(der)
+}
+
+func subject(req IssueRequest) pkix.Name {
+	n := pkix.Name{CommonName: req.CommonName}
+	if n.CommonName == "" {
+		n.CommonName = req.Names[0]
+	}
+	if req.Organization != "" {
+		n.Organization = []string{req.Organization}
+	}
+	return n
 }
 
 type Revoked struct {

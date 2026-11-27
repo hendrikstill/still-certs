@@ -261,9 +261,14 @@ func (e *env) zone(name, team string) {
 	e.call(e.approver(), "POST", "/api/v1/zones", map[string]string{"name": name, "team": team}, http.StatusCreated, nil)
 }
 
+// grantReq is a minimal valid Grant request body.
+func grantReq(team, profile string, names ...string) map[string]any {
+	return map[string]any{"team": team, "names": names, "profile": profile, "contacts": []string{team + "-ops@example.corp"}}
+}
+
 func (e *env) requestGrant(team, profile string, names ...string) grant {
 	var g grant
-	e.call(e.member(team), "POST", "/api/v1/grants", map[string]any{"team": team, "names": names, "profile": profile}, http.StatusCreated, &g)
+	e.call(e.member(team), "POST", "/api/v1/grants", grantReq(team, profile, names...), http.StatusCreated, &g)
 	return g
 }
 
@@ -386,4 +391,13 @@ func pemDecode(b []byte) []byte {
 		return nil
 	}
 	return p.Bytes
+}
+
+func (e *env) issuingCA() *x509.Certificate {
+	e.t.Helper()
+	c, err := x509.ParseCertificate(pemDecode(e.get("/ca/issuing.pem")))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return c
 }
