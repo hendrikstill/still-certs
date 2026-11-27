@@ -53,16 +53,22 @@ Everything is recorded in an append-only, hash-chained audit log that streams to
 
 ### Certificate Profiles
 
-17. As an Approver, I want to define Certificate Profiles (allowed key algorithms and sizes, signature algorithms, Certificate lifetime, Grant lifetime, whether wildcards are allowed, name constraints), so that corporate rules are enforced by the machine.
+17. As an Approver, I want to define Certificate Profiles (description, allowed key algorithms and sizes, signature algorithms, Certificate lifetime, Grant lifetime, whether wildcards are allowed, name constraints as allowed name suffixes, allowed Subject Organizations), so that corporate rules are enforced by the machine.
 18. As an Approver, I want a default Certificate lifetime of 30 days and a default Grant lifetime of 12 months, so that sensible values apply when unspecified.
 19. As an Approver, I want Profiles versioned immutably, so that it's always clear which rules applied to a given Certificate.
 20. As an Approver, I want a tightened Profile Version to apply immediately to new Grants and only after a grace period (default 60 days) to existing Grants, so that renewals don't break across the fleet overnight.
 21. As a Team member, I want to be notified when a Profile change affects my Grants, so that I can update clients before the grace period ends.
 22. As a Team member, I want a CSR that violates the Profile rejected with a clear reason, so that I can fix my client configuration.
+22a. As an Approver, I want removing an allowed Organization from a Profile treated as tightening, so that it follows the same grace period as other tightened rules.
+22b. As an Approver editing a Profile, I want to see a diff against the current version that flags tightening changes and asks for the grace period, so that I understand the impact before saving.
 
 ### Grants
 
 23. As a Team member, I want to request a Grant for a set of DNS names in my Team's Zones under a chosen Profile, so that my workloads can obtain Certificates.
+23a. As a Team member, I want to choose the Certificate Subject of my Grant (Common Name from the Grant's non-wildcard names, Organization from the Profile's allowed Organizations), so that issued Certificates carry the right identity. Every Grant name is also a SAN.
+23b. As a Team member, I want to give one or more notification e-mail addresses per Grant (at least one, prefilled with my Team's defaults), so that the right people hear about approvals, expiry, failed renewals and revocations.
+23c. As a Team member, I want to link one or more ticket keys (e.g. Jira `SHOP-123`) to a Grant, shown as deep links in the UI, so that approvers and auditors can trace the request to its change ticket.
+23d. As a Team member, I want every name checked live while I type the request (valid DNS name, in a Zone of my Team, wildcard allowed by the Profile, suffix constraint, duplicates, already covered by another active Grant), so that I fix problems before submitting.
 24. As a Team member, I want a Grant request for names outside my Team's Zones rejected immediately, so that I don't wait for an approval that can't happen.
 25. As a Team member, I want to request wildcard names only when the Profile allows wildcards, so that IT-Security's policy is respected.
 26. As a Team member, I want to mark a Grant as "requires HTTP-01", so that issuance also checks that the workload actually serves the name, where still-certs can reach it.
@@ -95,6 +101,10 @@ Everything is recorded in an append-only, hash-chained audit log that streams to
 47. As an operator, I want each renewal to use a fresh key when my client generates one, so that key rotation happens without downtime.
 48. As a Team member, I want to be notified when issuance for one of my accounts fails, so that I can fix it before the Certificate expires.
 49. As a Team member, I want to list all Certificates issued under my Grants with serial, names, validity and the account that requested them, so that I have an inventory.
+49a. As a Team member, I want a Certificate's details (Subject, SANs, Issuer, serial, key, signature algorithm, key usages, SHA-256 fingerprint, CRL and CA Issuers URLs, Grant and pinned Profile Version), so that I can verify what was issued.
+49b. As a Team member, I want to see when and how a Certificate was issued (exact time, ACME order, first issuance or renewal of which Certificate, source address and ACME client of the request), so that I can trace issuance to a machine.
+49c. As a Team member, I want to download a Certificate as PEM, as full chain (Certificate plus Issuing CA), the CA chain (Issuing CA plus Root CA) and as PKCS#7, so that I can configure servers and trust stores.
+49d. As a Team member, I want a view per ACME Account (shown as "Machine") with platform, ACME client, last address and contact, enrollment details (who created the EAB Token and when, account key and thumbprint), Certificate history and activity, so that I know each enrolled workload.
 
 ### Revocation
 
@@ -114,6 +124,8 @@ Everything is recorded in an append-only, hash-chained audit log that streams to
 ### Interfaces
 
 59. As a user, I want a clean web UI embedded in the binary, so that I need nothing else installed.
+59a. As a user, I want multi-field forms (Request Grant, Assign Zone, Profile editor) as full pages with a live summary of checks and consequences next to the form, and details in side panels I can expand, so that complex decisions are easy to review.
+59b. As an Approver assigning a Zone, I want to see the resulting ownership tree and which active Grants of other Teams would be affected, so that I don't break renewals by accident.
 60. As an automation engineer, I want a REST API covering everything the UI can do, so that I can integrate still-certs into pipelines.
 61. As an operator, I want a CLI built into the same binary, so that I can script tasks from a terminal.
 62. As a user of an AI assistant, I want an MCP server that acts as me (using my OIDC token) and can read status, Grants, Certificates and audit records and draft Grant requests, so that I can work with still-certs from my assistant.
@@ -151,6 +163,11 @@ Everything is recorded in an append-only, hash-chained audit log that streams to
   - HTTP-01 passes, if required
 - **Grant lifecycle**: requested → approved | rejected; approved → expired | revoked. Adding names or changing the Profile creates a Grant Revision that needs approval, and the current Grant stays valid meanwhile. Removing names applies immediately.
 - **Zones**: each Zone belongs to exactly one Team, and a name resolves to its most specific Zone.
+- **Certificate Subject**: each Grant stores a Common Name (one of its non-wildcard names) and an Organization (one of the allowed Organizations of its Profile Version). Every Grant name is a SAN; an ACME order may request any subset. The Issuer is always the Issuing CA's own DN and cannot be chosen per Grant. If the CSR's CN is absent from the order, the Grant's CN is used if it is among the ordered names, otherwise the first ordered name.
+- **Grant metadata**: notification e-mail addresses (at least one; Teams have configurable default addresses that prefill the request) and optional ticket keys. The ticket system is server configuration: display name, URL template (e.g. `https://jira.example.corp/browse/{key}`), key pattern, and whether a ticket is required.
+- **Issuance metadata**: every Certificate records the ACME order, order creation and issue time, the predecessor Certificate of the same ACME Account (renewal), the source address and the ACME client's User-Agent. ACME Accounts record who created their EAB Token and when, the account key thumbprint, last contact time and address.
+- **Downloads**: REST endpoints return a Certificate as PEM, full chain, CA chain and PKCS#7. Private keys are never held by still-certs.
+- **Web UI** (validated by the prototype on branch `prototype/ui-variants`): light enterprise admin console, left navigation (Grants, Approvals, Certificates, Zones, Certificate Profiles, Audit log), no emojis. Embedded in the binary and served at `/`; it signs in with OIDC authorization code + PKCE and calls the REST API with the user's token. The UI calls ACME Accounts "Machines".
 - **Revoking a Grant** always deactivates its ACME Accounts. Revoking its Certificates is optional and chosen by the Approver.
 - **Roles**: Team member (request Grants, create EAB Tokens, manage own accounts, revoke own Certificates), Approver (IT-Security: Zones, Profiles, approvals, any revocation), Auditor (read-only), Admin (Audit Sinks, notifications, CA operations).
 - **MCP** runs with the caller's OIDC identity and exposes read and draft-request tools only. Approval and revocation tools are not exposed.
@@ -212,4 +229,6 @@ Everything is recorded in an append-only, hash-chained audit log that streams to
 - Domain vocabulary is defined in `GLOSSARY.md`. Decisions are recorded in `docs/adr/0001`–`0003`.
 - The ACME Renewal Information extension (RFC 9773) could later let still-certs trigger early renewals; check client support before relying on it.
 - One Grant per ACME Account means one cert-manager Issuer or Traefik resolver per Grant. This is accepted.
-- The UI should make the approval view especially clear: wildcard names, HTTP-01 setting, Profile Version, Zones.
+- The UI should make the approval view especially clear: wildcard names, HTTP-01 setting, Profile Version, Zones, ticket links.
+- The UI prototype (`internal/ui/prototype/console.prototype.html` on branch `prototype/ui-variants`) is the visual reference for the real UI.
+- Open: whether assigning a nested Zone that breaks another Team's active Grants is blocked or only warned (prototype warns); whether typing an unknown Team on Zone assignment is allowed (prototype allows).

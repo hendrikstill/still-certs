@@ -23,6 +23,10 @@ _Avoid_: Cert, TLS
 A set of rules defined by IT-Security (algorithms, key sizes, lifetime, whether wildcards are allowed, name constraints) that every **Certificate** under it must satisfy; requests that violate it are rejected without human review.
 _Avoid_: Policy, template
 
+**Certificate Subject**:
+The identity written into every **Certificate** of a **Grant**: a Common Name chosen from the Grant's names and an Organization allowed by the **Certificate Profile**. The Issuer is always the **Issuing CA**.
+_Avoid_: Issuer name, DN
+
 **Profile Version**:
 An immutable revision of a **Certificate Profile**; a tightened version binds existing **Grants** only after a grace period.
 
@@ -44,6 +48,10 @@ _Avoid_: Permission, entitlement, certificate request
 A proposed change to a **Grant** that adds names or changes its **Certificate Profile**; it takes effect only after approval, while the current Grant stays valid.
 _Avoid_: Grant update, change request
 
+**Ticket Reference**:
+A key in the corporate ticket system (e.g. Jira `SHOP-123`) linked to a **Grant** and shown as a deep link.
+_Avoid_: Reference, issue
+
 **Approver**:
 A member of IT-Security who approves or rejects **Grants**.
 _Avoid_: Reviewer
@@ -56,6 +64,7 @@ _Avoid_: Log target, exporter
 
 **ACME Account**:
 A workload's registration with the still-certs ACME endpoint, identified by its account key and bound to exactly one **Grant**.
+The UI labels it **Machine**.
 _Avoid_: Client, agent
 
 **EAB Token**:
