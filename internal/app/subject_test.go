@@ -38,6 +38,7 @@ func TestGrantSubjectAndMetadataAreRecordedAndIssued(t *testing.T) {
 		grant
 		CommonName   string   `json:"commonName"`
 		Organization string   `json:"organization"`
+		Reason       string   `json:"reason"`
 		Contacts     []string `json:"contacts"`
 		Tickets      []struct {
 			Key string `json:"key"`
@@ -51,7 +52,11 @@ func TestGrantSubjectAndMetadataAreRecordedAndIssued(t *testing.T) {
 		"organization": "Example Shop GmbH",
 		"contacts":     []string{"ops@shop.corp", "Lead@Shop.corp"},
 		"tickets":      []string{"shop-123"},
+		"reason":       "Checkout API goes public",
 	}, http.StatusCreated, &g)
+	if g.Reason != "Checkout API goes public" {
+		t.Errorf("reason %q", g.Reason)
+	}
 	if g.CommonName != "api.shop.corp" || g.Organization != "Example Shop GmbH" {
 		t.Errorf("subject CN=%q O=%q", g.CommonName, g.Organization)
 	}

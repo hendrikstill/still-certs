@@ -118,7 +118,8 @@ var migrations = []string{
 	`ALTER TABLE grants ADD COLUMN common_name TEXT NOT NULL DEFAULT '';
 	 ALTER TABLE grants ADD COLUMN organization TEXT NOT NULL DEFAULT '';
 	 ALTER TABLE grants ADD COLUMN contacts TEXT NOT NULL DEFAULT '[]';
-	 ALTER TABLE grants ADD COLUMN tickets TEXT NOT NULL DEFAULT '[]';`,
+	 ALTER TABLE grants ADD COLUMN tickets TEXT NOT NULL DEFAULT '[]';
+	 ALTER TABLE grants ADD COLUMN reason TEXT NOT NULL DEFAULT '';`,
 	`ALTER TABLE eab_tokens ADD COLUMN created_by TEXT NOT NULL DEFAULT '';
 	 ALTER TABLE eab_tokens ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
 	 ALTER TABLE acme_accounts ADD COLUMN eab_key_id TEXT NOT NULL DEFAULT '';

@@ -268,6 +268,8 @@ type Grant struct {
 	Organization string      `json:"organization,omitempty"`
 	Contacts     []string    `json:"contacts"`
 	Tickets      []TicketRef `json:"tickets"`
+	// Reason is the requester's justification shown to Approvers.
+	Reason string `json:"reason,omitempty"`
 }
 
 // TicketRef is a ticket key with its deep link into the configured ticket system.
@@ -294,6 +296,7 @@ type GrantRequest struct {
 	Organization string   `json:"organization,omitempty"`
 	Contacts     []string `json:"contacts"`
 	Tickets      []string `json:"tickets,omitempty"`
+	Reason       string   `json:"reason,omitempty"`
 }
 
 func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req GrantRequest) (Grant, error) {
@@ -327,7 +330,7 @@ func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req Gr
 	}
 	now := s.clock.Now()
 	g := Grant{ID: newID("grt_"), Team: req.Team, Names: names, Profile: req.Profile, Status: GrantPending, RequestedBy: p.Subject, CreatedAt: now.UTC(),
-		CommonName: cn, Organization: strings.TrimSpace(req.Organization), Contacts: contacts, Tickets: s.ticketRefs(keys)}
+		CommonName: cn, Organization: strings.TrimSpace(req.Organization), Contacts: contacts, Tickets: s.ticketRefs(keys), Reason: strings.TrimSpace(req.Reason)}
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		prof, err := loadProfile(ctx, tx, req.Profile)
 		if KindOf(err) == KindNotFound {
@@ -359,8 +362,8 @@ func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req Gr
 		namesJSON, _ := json.Marshal(names)
 		contactsJSON, _ := json.Marshal(contacts)
 		ticketsJSON, _ := json.Marshal(keys)
-		if _, err := tx.ExecContext(ctx, `INSERT INTO grants (id, team, names, profile, status, requested_by, created_at, common_name, organization, contacts, tickets) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			g.ID, g.Team, string(namesJSON), g.Profile, g.Status, g.RequestedBy, unix(now), g.CommonName, g.Organization, string(contactsJSON), string(ticketsJSON)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO grants (id, team, names, profile, status, requested_by, created_at, common_name, organization, contacts, tickets, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			g.ID, g.Team, string(namesJSON), g.Profile, g.Status, g.RequestedBy, unix(now), g.CommonName, g.Organization, string(contactsJSON), string(ticketsJSON), g.Reason); err != nil {
 			return err
 		}
 		return s.audit.Append(ctx, tx, userActor(p), "grant.requested", "grant:"+g.ID, req)
@@ -390,8 +393,8 @@ func (s *Service) loadGrant(ctx context.Context, db store.DBTX, id string) (Gran
 	var names, contacts, tickets string
 	var created int64
 	var approved, expires sql.NullInt64
-	err := db.QueryRowContext(ctx, `SELECT id, team, names, profile, status, requested_by, decided_by, comment, created_at, approved_at, expires_at, common_name, organization, contacts, tickets FROM grants WHERE id = ?`, id).
-		Scan(&g.ID, &g.Team, &names, &g.Profile, &g.Status, &g.RequestedBy, &g.DecidedBy, &g.Comment, &created, &approved, &expires, &g.CommonName, &g.Organization, &contacts, &tickets)
+	err := db.QueryRowContext(ctx, `SELECT id, team, names, profile, status, requested_by, decided_by, comment, created_at, approved_at, expires_at, common_name, organization, contacts, tickets, reason FROM grants WHERE id = ?`, id).
+		Scan(&g.ID, &g.Team, &names, &g.Profile, &g.Status, &g.RequestedBy, &g.DecidedBy, &g.Comment, &created, &approved, &expires, &g.CommonName, &g.Organization, &contacts, &tickets, &g.Reason)
 	if err == sql.ErrNoRows {
 		return g, errf(KindNotFound, "grant %q not found", id)
 	}
