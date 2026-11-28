@@ -1,0 +1,84 @@
+# still-certs
+
+An internal certificate authority for corporate TLS, shipped as one Go binary.
+
+Teams request a **Grant** for DNS names in their own **Zones**. IT-Security approves it once. From then on, workloads get and renew **Certificates** automatically over standard ACME (certbot, cert-manager, Traefik, lego) with External Account Binding. No human is involved in renewals. Every decision is written to a hash-chained audit log.
+
+```
+Team requests Grant ──► Approver (IT-Security) approves ──► Team creates EAB Token
+                                                                   │
+              Certificates issued & renewed automatically ◄── workload registers via ACME
+```
+
+## Features
+
+- **Own CA**: import an Issuing CA signed by your corporate root, or generate a new Root and Issuing CA. CRL at `/crl`, no OCSP.
+- **ACME (RFC 8555)** with mandatory External Account Binding. The approved Grant is the proof of control, so no DNS-01 or HTTP-01 challenges are needed ([ADR 0003](docs/adr/0003-grant-is-proof-of-control.md)).
+- **Governance**:
+  - Teams mapped to directory groups.
+  - Zones owned by exactly one Team.
+  - Certificate Profiles (key algorithms, lifetimes, wildcards, suffixes, Organizations).
+  - Grants with approval, revocation, ticket links and a Triage inbox for IT-Security.
+- **Roles from OIDC groups**: Team member, Team Admin, Approver, Auditor, Admin.
+- **Notifications**:
+  - E-mail (immediate or as Digests), with personal subscriptions.
+  - Team and global webhooks, signed with HMAC-SHA256.
+  - Expiry and renewal warnings.
+- **Audit log**: append-only and hash-chained, with a verification endpoint.
+- **Web console** embedded in the binary, with a **REST API** behind it.
+- **GitOps-friendly settings**: everything in the config file; values present there are locked in the console ([ADR 0006](docs/adr/0006-file-settings-lock-console-settings.md)).
+
+## Quick start
+
+Requirements: Go 1.26 and an OIDC provider (Keycloak or Entra ID).
+
+```sh
+go build -o still-certs ./cmd/still-certs
+
+export STILL_CERTS_KEK=$(head -c32 /dev/urandom | base64)   # keep this safe: it encrypts the CA key
+cp deploy/config.example.yaml config.yaml                   # edit externalURL, oidc, ca
+./still-certs serve -config config.yaml
+```
+
+To try it on your laptop without an identity provider, follow [Local setup](docs/local-setup.md).
+
+For a first real installation, use `ca.mode: generate` with `ca.rootKeyOut` pointing to a writable path. Open `externalURL` in the browser and sign in.
+
+`still-certs` expects TLS to be terminated in front of it, for example by a reverse proxy or an ingress.
+
+## Documentation
+
+| Document | For |
+|---|---|
+| [Local setup](docs/local-setup.md) | Trying everything on one machine with a development identity provider |
+| [Operator guide](docs/operator-guide.md) | Installing, configuring, OIDC, CA setup, keys, backup |
+| [User guide](docs/user-guide.md) | Using the console: Teams, Zones, Profiles, Grants, Machines, notifications |
+| [ACME client guide](docs/acme.md) | Enrolling workloads with certbot, lego, cert-manager and Traefik |
+| [REST API reference](docs/api.md) | Automation |
+| [Glossary](GLOSSARY.md) | Domain terms |
+| [ADRs](docs/adr/) | Architecture decisions |
+| [Spec](docs/specs/0001-still-certs-v1.md) | v1 product specification |
+
+## Development
+
+```sh
+go vet ./... && go test ./...
+```
+
+The integration tests in `internal/app` drive the whole application through its HTTP interface.
+
+Development helpers live in `tools/`: `devoidc` (an OIDC issuer with a user picker), `devtls` (an HTTPS front-end) and `devseed` (example data). See [Local setup](docs/local-setup.md).
+
+## Status
+
+The following parts of the v1 spec are not implemented yet:
+
+- Grant Revisions and Re-approval
+- Grant Transfer
+- Profile Versions with grace periods
+- HTTP-01 for Grants
+- Audit Sinks
+- PostgreSQL (currently SQLite only, single node)
+- The CLI beyond `serve`
+- The MCP server
+- Packaging (RPM, OCI image, Helm chart)

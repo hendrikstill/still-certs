@@ -1,0 +1,28 @@
+# Local development configuration. NOT for production: fixed key, development OIDC issuer.
+# Run from the repository root; see docs/local-setup.md.
+listen: "127.0.0.1:8080"                 # plain HTTP, as behind a proxy in production
+externalURL: "https://127.0.0.1:8443"    # tools/devtls; ACME clients require HTTPS
+databasePath: "deploy/local/data/still-certs.db"
+# Fixed development key encryption key. Never reuse it.
+keyEncryptionKey: "ZGV2LW9ubHktZGV2LW9ubHktZGV2LW9ubHktZGV2LW8="
+
+oidc:
+  issuer: "http://127.0.0.1:5556"   # tools/devoidc
+  clientID: "still-certs"
+  groupsClaim: "groups"
+  approverGroups: ["it-security"]
+  adminGroups: ["still-certs-admins"]
+  auditorGroups: ["auditors"]
+
+ca:
+  mode: generate
+  commonName: "still-certs Local Dev"
+  rootKeyOut: "deploy/local/data/root-key.pem"
+
+notifications:
+  timeZone: "Europe/Berlin"
+  # Uncomment to see e-mails in a local catcher, e.g. `podman run -p 1025:1025 -p 8025:8025 docker.io/axllent/mailpit`
+  # smtp:
+  #   host: "127.0.0.1"
+  #   port: 1025
+  #   from: "still-certs@example.corp"
