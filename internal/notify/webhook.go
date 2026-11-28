@@ -77,7 +77,8 @@ func (n *Notifier) webhooks(ctx context.Context, tx store.DBTX, ev audit.Event, 
 	}
 	d := delivery{channel: channelWebhook, category: m.Category, grantID: g.ID, subject: m.Subject, dedupeKey: m.Once, payload: body}
 	var out []delivery
-	if n.teams != nil {
+	// Waiting requests are for Approvers, never for the Team; global webhooks still see them.
+	if n.teams != nil && !m.Approvers {
 		t, ok, err := n.teams.TeamWebhookTarget(ctx, tx, g.Team)
 		if err != nil {
 			return nil, err

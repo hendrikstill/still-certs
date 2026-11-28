@@ -53,7 +53,7 @@ func (w warning) detail() string {
 	on := w.ExpiresAt.Format("2 Jan 2006 15:04 MST")
 	switch w.Kind {
 	case warnGrantExpiry:
-		return "valid until " + on + ". Its Machines cannot renew after that; ask an Approver for a new Grant in time."
+		return "valid until " + on + ". Its Machines cannot renew after that; request a Re-approval in time."
 	case warnCertificateExpiry:
 		return fmt.Sprintf("Certificate %s (%s) on Machine %s expires %s and has not been renewed.", w.Serial, strings.Join(w.Names, ", "), w.Machine, on)
 	}
@@ -190,7 +190,7 @@ func grantExpiries(ctx context.Context, tx store.DBTX, now time.Time) ([]raised,
 		expires := time.Unix(0, exp).UTC()
 		nearest, farther, _ := crossed(GrantExpiryWarnings, expires, now)
 		for _, th := range append(farther, nearest) {
-			out = append(out, raised{key: fmt.Sprintf("grant:%s:expiry:%s", id, th), grantID: id, deadline: expires, superseded: th != nearest,
+			out = append(out, raised{key: fmt.Sprintf("grant:%s:expiry:%d:%s", id, expires.UnixNano(), th), grantID: id, deadline: expires, superseded: th != nearest,
 				w: warning{Kind: warnGrantExpiry, Days: int(th / (24 * time.Hour)), ExpiresAt: expires}})
 		}
 	}

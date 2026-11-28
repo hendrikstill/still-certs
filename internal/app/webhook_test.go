@@ -217,3 +217,23 @@ func TestGlobalWebhooksReceiveEventsOfAllTeams(t *testing.T) {
 		t.Errorf("blog event %+v", h.Event)
 	}
 }
+
+func TestGlobalWebhooksReceiveWaitingRequestsButTeamWebhooksDoNot(t *testing.T) {
+	siem := newHookReceiver(t)
+	e := newEnv(t, func(c *app.Config) {
+		c.Notifications.Webhooks = []app.WebhookConfig{{Name: "siem", URL: siem.url("/siem"), Secret: "s3cret", Categories: []string{"decisions"}}}
+	})
+	e.approvedGrant("shop", "shop.corp", "www.shop.corp")
+	e.zone("blog.corp", "blog")
+	e.setWebhook("blog", siem.url("/blog"), "decisions")
+
+	g := e.requestGrant("blog", "web", "www.blog.corp")
+	if h := siem.await(t, "/siem", "grant.requested", 2); h.Event.Grant.ID != g.ID {
+		t.Errorf("global webhook got %+v", h.Event)
+	}
+	e.approve(g.ID)
+	siem.await(t, "/blog", "grant.approved", 1)
+	if got := siem.find("/blog", "grant.requested"); len(got) != 0 {
+		t.Errorf("Team webhook got the waiting request: %+v", got)
+	}
+}

@@ -242,10 +242,7 @@ func (n *Notifier) record(ctx context.Context, d due, sendErr error) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET status = ?, attempts = ?, last_error = ? WHERE id = ?`, statusFailed, attempts, sendErr.Error(), d.id); err != nil {
 		return err
 	}
-	subject := "delivery:" + d.id
-	if d.grantID != "" {
-		subject = "grant:" + d.grantID
-	}
+	subject := auditSubject(d.id, d.grantID)
 	if err := n.audit.Append(ctx, tx, "system:notifier", "notification.failed", subject, map[string]any{
 		"deliveryId": d.id, "channel": d.channel, "recipient": d.recipient, "eventSeq": d.eventSeq, "attempts": attempts, "error": sendErr.Error(),
 	}); err != nil {
@@ -267,4 +264,12 @@ func newID() string {
 	b := make([]byte, 12)
 	rand.Read(b)
 	return "dlv_" + hex.EncodeToString(b)
+}
+
+// auditSubject names the Grant a delivery is about, or the delivery itself.
+func auditSubject(deliveryID, grantID string) string {
+	if grantID != "" {
+		return "grant:" + grantID
+	}
+	return "delivery:" + deliveryID
 }

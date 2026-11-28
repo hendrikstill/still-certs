@@ -130,12 +130,12 @@ func (n *Notifier) route(ctx context.Context, tx store.DBTX, ev audit.Event) ([]
 		if out, err = n.mailAll(g.Addresses, g.ID, m); err != nil {
 			return nil, err
 		}
-		hooks, err := n.webhooks(ctx, tx, ev, g, m)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, hooks...)
 	}
+	hooks, err := n.webhooks(ctx, tx, ev, g, m)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, hooks...)
 	if toMailbox && !mailedTo(out, n.cfg.ITSecurityMailbox) {
 		mail, err := render(n.cfg.ITSecurityMailbox, forMailbox, "You receive this as the IT-Security mailbox.")
 		if err != nil {

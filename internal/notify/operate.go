@@ -64,7 +64,7 @@ func (n *Notifier) Deliveries(ctx context.Context, status string, page paging.Re
 	return paging.Finish(page, out, func(d DeliveryView) paging.Key { return paging.Key{K: d.CreatedAt.UnixNano(), ID: d.ID} }), nil
 }
 
-// Resend queues a failed delivery again, with a fresh 24h until it is given up.
+// Resend queues a failed delivery again, as if new: fresh backoff and 24h until it is given up.
 func (n *Notifier) Resend(ctx context.Context, actor, id string) error {
 	tx, err := n.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -83,14 +83,10 @@ func (n *Notifier) Resend(ctx context.Context, actor, id string) error {
 		return &governance.Error{Kind: governance.KindConflict, Msg: fmt.Sprintf("delivery is %s; only failed deliveries can be resent", status)}
 	}
 	now := n.clock.Now().UnixNano()
-	if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET status = ?, created_at = ?, next_attempt_at = ? WHERE id = ?`, statusPending, now, now, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET status = ?, attempts = 0, created_at = ?, next_attempt_at = ? WHERE id = ?`, statusPending, now, now, id); err != nil {
 		return err
 	}
-	subject := "delivery:" + id
-	if grantID != "" {
-		subject = "grant:" + grantID
-	}
-	if err := n.audit.Append(ctx, tx, actor, "notification.resent", subject, map[string]any{"deliveryId": id, "channel": channel, "recipient": recipient}); err != nil {
+	if err := n.audit.Append(ctx, tx, actor, "notification.resent", auditSubject(id, grantID), map[string]any{"deliveryId": id, "channel": channel, "recipient": recipient}); err != nil {
 		return err
 	}
 	return tx.Commit()
