@@ -14,20 +14,25 @@ import (
 	"github.com/hendrikstill/still-certs/internal/notify"
 	"github.com/hendrikstill/still-certs/internal/paging"
 	"github.com/hendrikstill/still-certs/internal/policy"
+	"github.com/hendrikstill/still-certs/internal/settings"
 )
 
 type API struct {
-	gov    *governance.Service
-	notify *notify.Notifier
-	auth   *identity.Authenticator
-	audit  *audit.Log
-	mux    *http.ServeMux
+	gov      *governance.Service
+	settings *settings.Service
+	notify   *notify.Notifier
+	auth     *identity.Authenticator
+	audit    *audit.Log
+	mux      *http.ServeMux
 }
 
 type handlerFunc func(r *http.Request, p identity.Principal) (int, any, error)
 
-func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log, n *notify.Notifier) *API {
-	a := &API{gov: gov, notify: n, auth: auth, audit: log, mux: http.NewServeMux()}
+func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log, n *notify.Notifier, set *settings.Service) *API {
+	a := &API{gov: gov, settings: set, notify: n, auth: auth, audit: log, mux: http.NewServeMux()}
+	a.handle("GET /api/v1/settings", a.getSettings)
+	a.handle("PATCH /api/v1/settings", a.updateSettings)
+	a.handle("GET /api/v1/settings/export", a.exportSettings)
 	a.handle("GET /api/v1/notifications/deliveries", a.listDeliveries)
 	a.handle("POST /api/v1/notifications/deliveries/{id}/resend", a.resendDelivery)
 	a.handle("POST /api/v1/notifications/test-mail", a.sendTestMail)
@@ -229,6 +234,25 @@ func (a *API) resendDelivery(r *http.Request, p identity.Principal) (int, any, e
 		return 0, nil, &governance.Error{Kind: governance.KindForbidden, Msg: "only Admins may resend deliveries"}
 	}
 	return http.StatusOK, struct{}{}, a.notify.Resend(r.Context(), "user:"+p.Subject, r.PathValue("id"))
+}
+
+func (a *API) getSettings(r *http.Request, p identity.Principal) (int, any, error) {
+	v, err := a.settings.View(p)
+	return http.StatusOK, v, err
+}
+
+func (a *API) updateSettings(r *http.Request, p identity.Principal) (int, any, error) {
+	var patch map[string]json.RawMessage
+	if err := decode(r, &patch); err != nil {
+		return 0, nil, err
+	}
+	v, err := a.settings.Update(r.Context(), p, patch)
+	return http.StatusOK, v, err
+}
+
+func (a *API) exportSettings(r *http.Request, p identity.Principal) (int, any, error) {
+	y, err := a.settings.Export(p)
+	return http.StatusOK, map[string]string{"yaml": y}, err
 }
 
 func (a *API) sendTestMail(r *http.Request, p identity.Principal) (int, any, error) {

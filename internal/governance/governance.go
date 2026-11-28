@@ -84,13 +84,17 @@ type Service struct {
 	crlURL    string
 	issuerURL string
 	eabTTL    time.Duration
-	tickets   policy.TicketSystem
-	triage    Triage
+	live      func() Live
 }
 
-func New(db *sql.DB, log *audit.Log, c clock.Clock, s *seal.Sealer, authority *ca.CA, baseURL string, tickets policy.TicketSystem, triage Triage) *Service {
-	return &Service{db: db, audit: log, clock: c, sealer: s, ca: authority, crlURL: baseURL + "/crl", issuerURL: baseURL + "/ca/issuing.pem", eabTTL: DefaultEABTokenTTL, tickets: tickets,
-		triage: triage.withDefaults()}
+// Live are the settings an Admin can change while still-certs runs (ADR 0006).
+type Live struct {
+	Tickets policy.TicketSystem
+	Triage  Triage
+}
+
+func New(db *sql.DB, log *audit.Log, c clock.Clock, s *seal.Sealer, authority *ca.CA, baseURL string, live func() Live) *Service {
+	return &Service{db: db, audit: log, clock: c, sealer: s, ca: authority, crlURL: baseURL + "/crl", issuerURL: baseURL + "/ca/issuing.pem", eabTTL: DefaultEABTokenTTL, live: live}
 }
 
 func (s *Service) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
@@ -292,9 +296,9 @@ type TicketRef struct {
 }
 
 func (s *Service) ticketRefs(keys []string) []TicketRef {
-	out := []TicketRef{}
+	out, tickets := []TicketRef{}, s.live().Tickets
 	for _, k := range keys {
-		out = append(out, TicketRef{Key: k, URL: s.tickets.Link(k)})
+		out = append(out, TicketRef{Key: k, URL: tickets.Link(k)})
 	}
 	return out
 }
@@ -337,7 +341,7 @@ func (s *Service) RequestGrant(ctx context.Context, p identity.Principal, req Gr
 	if err != nil {
 		return Grant{}, errf(KindInvalid, "%v", err)
 	}
-	keys, err := s.tickets.NormalizeKeys(req.Tickets)
+	keys, err := s.live().Tickets.NormalizeKeys(req.Tickets)
 	if err != nil {
 		return Grant{}, errf(KindInvalid, "%v", err)
 	}

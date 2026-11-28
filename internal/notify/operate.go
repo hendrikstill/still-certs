@@ -101,8 +101,9 @@ func (n *Notifier) SendTestMail(ctx context.Context, actor, to string) error {
 	if err != nil || addr.Name != "" {
 		return &governance.Error{Kind: governance.KindInvalid, Msg: fmt.Sprintf("%q is not an e-mail address", to)}
 	}
-	if n.mailer == nil {
-		return &governance.Error{Kind: governance.KindConflict, Msg: "e-mail is not configured: set notifications.smtp.host"}
+	mailer := n.live().Mailer
+	if mailer == nil {
+		return &governance.Error{Kind: governance.KindConflict, Msg: "e-mail is not configured: set up SMTP on the Settings page"}
 	}
 	m := message{Category: "test", Subject: "Test mail", Intro: "This is a test mail from still-certs. If you can read it, e-mail notifications work.",
 		Link: n.cfg.BaseURL + "/", LinkText: "Open still-certs"}
@@ -110,7 +111,7 @@ func (n *Notifier) SendTestMail(ctx context.Context, actor, to string) error {
 	if err != nil {
 		return err
 	}
-	if err := n.mailer.Send(msg); err != nil {
+	if err := mailer.Send(msg); err != nil {
 		return fmt.Errorf("%w: %v", ErrMailFailed, err)
 	}
 	return n.audit.Append(ctx, n.db, actor, "notification.test_sent", actor, map[string]any{"to": addr.Address})

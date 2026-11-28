@@ -268,6 +268,8 @@ const ICONS = {
   external: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
   logout: '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 17l-5-5 5-5M5 12h11"/>',
   users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-6 6.5-6s5.9 2.4 6.5 6"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.3c2 .8 3.2 2.9 3.5 5.7"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>',
+  lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   edit: '<path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="m13 7 4 4"/>',
 };
 const ic = (n, size) => `<svg class="i" viewBox="0 0 24 24" ${size ? `style="width:${size}px;height:${size}px"` : ""}>${ICONS[n]}</svg>`;
@@ -327,7 +329,7 @@ const ACTIONS = { "grant.requested": "requested Grant", "grant.approved": "appro
   "grant.notification_categories_changed": "changed notification categories of Grant", "issuance.rejected": "was refused a certificate under Grant",
   "notification.failed": "gave up delivering a notification about", "grant.warnings_raised": "raised expiry warnings for Grant", "grant.request_escalated": "escalated waiting request for Grant", "subscription.changed": "changed Personal Subscription of",
   "notification.resent": "resent a failed notification about", "notification.test_sent": "sent a test mail as",
-  "grant.notice_sent": "notified the Team of Grant" };
+  "grant.notice_sent": "notified the Team of Grant", "settings.changed": "changed" };
 const CRL_REASONS = ["unspecified", "keyCompromise", "cACompromise", "affiliationChanged", "superseded", "cessationOfOperation", "certificateHold", "", "removeFromCRL", "privilegeWithdrawn", "aACompromise"];
 function evDetails(e) {
   const d = e.details || {}, out = [];
@@ -346,6 +348,7 @@ function evDetails(e) {
   if (e.action === "notification.resent") out.push(`${d.channel === "webhook" ? "webhook" : "mail"} to ${d.recipient}`);
   if (e.action === "notification.test_sent") out.push(`to ${d.to}`);
   if (e.action === "grant.notice_sent") out.push(`"${d.subject}"`);
+  if (e.action === "settings.changed") out.push((d.changes || []).map(c => `${SETTING_LABEL[c.setting] || c.setting}${c.reset ? " reset to default" : ""}${typeof c.new === "string" ? `: ${c.old || "unset"} → ${c.new}` : ""}${c.secretChanged ? " (secret changed)" : ""}`).join("; "));
   return out.filter(Boolean).join(" · ");
 }
 const REASON_LABEL = { unspecified: "Unspecified", keyCompromise: "Key compromise", cACompromise: "CA compromise", affiliationChanged: "Affiliation changed", superseded: "Superseded",
@@ -536,7 +539,7 @@ let errMsg = "", busy = false;
 function fail(e) {
   if (e instanceof AuthError) return;
   errMsg = e.message; busy = false;
-  if (modal || ["profileEdit", "requestGrant", "assignZone"].includes(page)) render();
+  if (modal || ["profileEdit", "requestGrant", "assignZone", "settings"].includes(page)) render();
   toast(e.message, true);
 }
 async function act(fn) {
@@ -620,8 +623,15 @@ const A = {
   }),
   resend: (id) => act(async () => { await post(`/notifications/deliveries/${encodeURIComponent(id)}/resend`); loadDeliveries(); toast("Queued for delivery again"); }),
   testMail: (to) => act(async () => {
-    const r = await post("/notifications/test-mail", { to: to.trim() }); DL.test = { ok: true, msg: `Test mail accepted by the mail server for ${r.to}.` }; render(); toast("Test mail sent");
+    SG.errKey = "testMail"; const r = await post("/notifications/test-mail", { to: to.trim() }); SG.test = `Test mail accepted by the mail server for ${r.to}.`; render(); toast("Test mail sent");
   }),
+  saveSetting: (k) => act(async () => {
+    SG.errKey = k; setSettings(await api("/settings", { method: "PATCH", body: { [k]: SETTING_BODY[k](SG.draft[k]) } }), k); render(); toast(`${SETTING_LABEL[k]} saved`);
+  }),
+  resetSetting: (k) => act(async () => {
+    SG.errKey = k; setSettings(await api("/settings", { method: "PATCH", body: { [k]: null } }), k); modal = null; render(); toast(`${SETTING_LABEL[k]} reset to default`);
+  }),
+  exportSettings: () => act(async () => { const r = await api("/settings/export"); modal = { kind: "settingsExport", arg: r.yaml }; render(); }),
   archiveTeam: (id) => act(async () => { await post(`/teams/${encodeURIComponent(id)}/archive`); modal = null; await reload(); toast(`Team ${teamName(id)} archived`); }),
   enroll: (id) => act(async () => { const tok = await post(`/grants/${id}/eab-tokens`); delete LZ["eab:" + id]; delete LZ["act:" + id]; eabTab = "certbot"; modal = { kind: "eab", arg: { id, tok } }; errMsg = ""; render(); }),
   assignZone: (name, team) => act(async () => {
@@ -862,6 +872,13 @@ const isWild = (n) => n?.startsWith("*.") || false, hasWild = (g) => g.names.som
 const bulkList = (gs, extra) => `<div class="tbulk-list">${gs.map(g => `<div>${g.names.map(n => `<span class="chip ${isWild(n) ? "wild" : ""}">${esc(n)}</span>`).join(" ")}
   <div class="faint" style="padding:2px 0 0;border:0">Team ${esc(teamName(g.team))} · ${esc(g.profile)}${extra ? " · " + extra(g) : ""}</div></div>`).join("")}</div>`;
 const MODALS = {
+  resetSetting: (k) => head(`Reset ${SETTING_LABEL[k]}`) + `<div class="drawer-body"><p class="muted">The value set in the console is removed and the default applies right away.</p>${errHtml()}</div>
+    <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button ${redBtn} onclick="A.resetSetting('${k}')">Reset to default</button></div>`,
+  settingsExport: (yaml) => head("Settings as YAML") + `<div class="drawer-body">
+    <p class="muted" style="margin:8px 0 0">Settings that differ from their defaults, in config-file form. Commit them to your config file; settings in the file are then locked in the console.</p>
+    <div class="note">${ic("alert")}<span>Secrets are not exported. Add the SMTP password and each webhook's secret yourself.</span></div>
+    <div class="secret">${esc(yaml)}<button onclick="copyText(this.parentNode.firstChild.textContent,'YAML')">${ic("copy")}Copy</button></div></div>
+    <div class="drawer-foot"><button class="primary" onclick="closeModal()">Done</button></div>`,
   bulkApprove: () => { const gs = [...TQ.sel.values()], wild = gs.filter(g => hasWild(g)).length;
     return head(`Approve ${gs.length} Grant request${gs.length === 1 ? "" : "s"}`, wild ? `<div style="font-size:13px;color:#7c3aed">${wild} with wildcard names</div>` : "") + `<div class="drawer-body">
     <p class="muted" style="margin:8px 0 0">Check every name. Each Grant is approved on its own and gets its own audit entry.</p>${bulkList(gs, g => `requested by ${esc(g.by)}`)}
@@ -1408,7 +1425,7 @@ function myNotificationsPage() {
     ${errHtml()}<div style="display:flex;gap:8px;margin-top:16px"><button class="primary" ${noMail ? "disabled" : ""} onclick="A.saveSubscription()">${ic("check")}Save</button>
       <button onclick="NF.draft=draftOf(NF.data);render()">Reset</button></div></div>`;
 }
-const DL = { status: "failed", items: [], next: "", loading: false, error: "", loaded: false, test: null, to: "" };
+const DL = { status: "failed", items: [], next: "", loading: false, error: "", loaded: false };
 function loadDeliveries(more) {
   if (DL.loading) return; DL.loading = true; DL.error = ""; if (!more) { DL.items = []; DL.next = ""; }
   api(pageUrl("/notifications/deliveries" + (DL.status ? "?status=" + DL.status : ""), 100, more ? DL.next : ""))
@@ -1419,11 +1436,7 @@ function notificationsPage() {
   if (!DL.loaded && !DL.loading) loadDeliveries();
   const st = (d) => d.status === "sent" ? status("valid", "Sent") : d.status === "failed" ? status("revoked", "Failed") : status("pending", "Pending");
   const seg = [["failed", "Failed"], ["pending", "Pending"], ["sent", "Sent"], ["", "All"]].map(([k, l]) => `<button class="${DL.status === k ? "on" : ""}" onclick="DL.status='${k}';loadDeliveries()">${l}</button>`).join("");
-  const test = me().admin ? `<div class="card" style="padding:16px 20px;margin-bottom:16px"><div class="form-sec-t">Test mail</div>
-    <div class="hint">Sends a mail right away and shows the mail server's answer.</div>
-    <div style="display:flex;gap:8px;margin-top:8px;max-width:560px"><input id="tmTo" value="${esc(DL.to)}" placeholder="Your address" oninput="DL.to=this.value;DL.test=null"><button onclick="DL.test=null;A.testMail(DL.to).catch(()=>{})">${ic("mail")}Send test mail</button></div>
-    ${DL.test ? `<div class="msg ok" style="margin-top:8px">${ic("check")}<span>${esc(DL.test.msg)}</span></div>` : ""}</div>` : "";
-  return `<div class="page-head"><div><h1>Notifications</h1><p>Every e-mail and webhook delivery. Failed ones were given up after 24 hours of retries.</p></div></div>${test}
+  return `<div class="page-head"><div><h1>Notifications</h1><p>Every e-mail and webhook delivery. Failed ones were given up after 24 hours of retries. SMTP, global webhooks and the test mail are on the <a href="#/settings">Settings</a> page.</p></div></div>
     <div class="card"><div class="toolbar"><div class="seg">${seg}</div><button class="ghost" style="margin-left:auto" onclick="loadDeliveries()">${ic("refresh")}Refresh</button></div>
     <table><tr><th>Created</th><th>Channel</th><th>Recipient</th><th>Subject</th><th>Status</th>${me().admin ? "<th></th>" : ""}</tr>
     ${DL.items.map(d => `<tr><td class="muted" style="white-space:nowrap">${fmt(dt(d.createdAt))}<div class="faint" style="font-size:12px">${timeOnly(dt(d.createdAt))}</div></td>
@@ -1435,8 +1448,90 @@ function notificationsPage() {
     ${DL.next ? `<div class="toolbar" style="border-top:1px solid var(--border);border-bottom:0"><button style="margin-left:auto" ${DL.loading ? "disabled" : ""} onclick="loadDeliveries(true)">Load older</button></div>` : ""}</div>`;
 }
 
+// ---------- settings (ADR 0006): file values lock, console values apply live ----------
+const SG = { data: null, draft: null, loading: false, error: "", errKey: "", to: "", test: "" };
+const SETTING_LABEL = { smtp: "SMTP", itSecurityMailbox: "IT-Security mailbox", timeZone: "Time zone", webhooks: "Global webhooks", tickets: "Ticket system", triage: "Triage thresholds" };
+const TRIAGE_FIELDS = [["staleDays", "Stale requests", "Pending requests older than this"], ["endingDays", "Ending soon", "Grants expiring within this"],
+  ["unusedDays", "Unused", "Approved Grants without a Machine after this"], ["idleDays", "Idle", "Grants without an issuance for this long"]];
+const SETTING_BODY = {
+  smtp: (x) => ({ host: x.host.trim(), port: +x.port || 0, username: x.username.trim(), from: x.from.trim(), ...(x.password ? { password: x.password } : {}) }),
+  itSecurityMailbox: (x) => x.trim(),
+  timeZone: (x) => x.trim(),
+  webhooks: (ws) => ws.map(w => ({ name: w.name.trim(), url: w.url.trim(), categories: w.categories, ...(w.secret ? { secret: w.secret } : {}) })),
+  tickets: (x) => ({ system: x.system.trim(), urlTemplate: x.urlTemplate.trim(), keyPattern: x.keyPattern.trim(), required: !!x.required }),
+  triage: (x) => Object.fromEntries(TRIAGE_FIELDS.map(([k]) => [k, +x[k] || 0])),
+};
+function settingDraft(k, val) {
+  val = structuredClone(val);
+  if (k === "smtp") return { ...val, port: val.port || "", password: "" };
+  if (k === "webhooks") return (val || []).map(w => ({ ...w, secret: "", saved: true }));
+  return val;
+}
+function setSettings(d, only) {
+  SG.data = d; SG.draft = SG.draft || {};
+  for (const k in d.settings) if (!only || k === only) SG.draft[k] = settingDraft(k, d.settings[k].value);
+  if (!only || only === "tickets") setTickets(d.settings.tickets.value);
+}
+function loadSettings() {
+  if (SG.loading) return; SG.loading = true; SG.error = "";
+  api("/settings").then(d => setSettings(d), e => { SG.error = e.message; }).finally(() => { SG.loading = false; render(); });
+}
+const settingSource = (st) => st.source === "file" ? `<span class="chip">${ic("lock")} Config file</span>` : st.source === "console" ? `<span class="chip">Set in console</span>` : `<span class="chip">Default</span>`;
+function settingCard(k, desc, fields, extra) {
+  const st = SG.data.settings[k], ro = st.locked || !me().admin, dis = ro ? "disabled" : "";
+  const foot = ro ? (st.source === "file" ? `<div class="hint" style="margin-top:12px">${ic("lock")} Managed in the config file. Change it there.</div>` : "")
+    : `${SG.errKey === k ? errHtml() : ""}<div style="display:flex;gap:8px;margin-top:14px"><button class="primary" onclick="A.saveSetting('${k}')">${ic("check")}Save</button>
+      <button onclick="SG.draft['${k}']=settingDraft('${k}',SG.data.settings['${k}'].value);SG.errKey='';render()">Discard changes</button>
+      ${st.source === "console" ? `<button class="ghost" style="margin-left:auto" onclick="openModal('resetSetting','${k}')">Reset to default</button>` : ""}</div>`;
+  return `<div class="card" style="padding:16px 20px;margin-bottom:16px"><div style="display:flex;align-items:center;gap:10px"><div class="form-sec-t" style="margin:0">${SETTING_LABEL[k]}</div>${settingSource(st)}</div>
+    <div class="hint">${desc}</div><fieldset ${dis} style="border:0;padding:0;margin:0">${fields}</fieldset>${foot}${extra || ""}</div>`;
+}
+const sIn = (k, f, attrs) => `<input ${attrs || ""} value="${esc(SG.draft[k][f] ?? "")}" oninput="SG.draft['${k}']['${f}']=this.value">`;
+const sField = (label, input, hint) => `<label>${label}</label>${input}${hint ? `<div class="hint">${hint}</div>` : ""}`;
+function webhookRows() {
+  const ws = SG.draft.webhooks;
+  return (ws.length ? ws.map((w, i) => `<div style="border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-top:10px">
+    <div style="display:grid;grid-template-columns:160px 1fr auto;gap:8px;align-items:end">
+      <div><label style="margin-top:0">Name</label><input value="${esc(w.name)}" ${w.saved ? "readonly" : ""} oninput="SG.draft.webhooks[${i}].name=this.value"></div>
+      <div><label style="margin-top:0">URL</label><input class="mono" value="${esc(w.url)}" placeholder="https://siem.example.corp/still-certs" oninput="SG.draft.webhooks[${i}].url=this.value"></div>
+      <button class="ghost" title="Remove" onclick="SG.draft.webhooks.splice(${i},1);render()">${ic("x")}</button></div>
+    <label>Secret</label><input type="password" autocomplete="new-password" value="${esc(w.secret)}" placeholder="${w.secretSet ? "Unchanged" : "Required"}" oninput="SG.draft.webhooks[${i}].secret=this.value">
+    <div style="display:flex;flex-wrap:wrap;gap:4px 18px;margin-top:8px">${CATS.map(([c, l]) => `<label style="display:flex;gap:6px;align-items:center;color:var(--text);font-weight:400;margin:0"><input type="checkbox" style="width:auto;height:auto" ${w.categories.includes(c) ? "checked" : ""}
+      onchange="const x=SG.draft.webhooks[${i}].categories;this.checked?x.push('${c}'):x.splice(x.indexOf('${c}'),1)"> ${l}</label>`).join("")}</div></div>`).join("")
+    : `<div class="faint" style="margin-top:10px;font-size:13px">No global webhooks.</div>`) +
+    `<button style="margin-top:10px" onclick="SG.draft.webhooks.push({name:'',url:'',secret:'',categories:['security'],secretSet:false});render()">${ic("plus")}Add webhook</button>`;
+}
+function settingsPage() {
+  if (!SG.data && !SG.loading && !SG.error) loadSettings();
+  const headHtml = `<div class="page-head"><div><h1>Settings</h1><p>Settings in the config file are locked here. Changes made here apply right away and are audited.</p></div>
+    ${SG.data ? `<button style="margin-left:auto" onclick="A.exportSettings()">${ic("download")}Export as YAML</button>` : ""}</div>`;
+  if (!SG.data) return headHtml + `<div class="card"><div class="empty">${SG.error ? esc(SG.error) : "Loading"}</div></div>`;
+  const ro = SG.data.readOnly ? `<div class="note" style="margin:0 0 16px">${ic("lock")}<span>All settings are read-only: <span class="mono">console.settingsReadOnly</span> is set in the config file.</span></div>`
+    : !me().admin ? `<div class="note" style="margin:0 0 16px">${ic("eye")}<span>Only Admins can change settings.</span></div>` : "";
+  const sm = SG.data.settings.smtp.value;
+  const testMail = me().admin ? `<div style="border-top:1px solid var(--border);margin-top:16px;padding-top:12px"><div class="form-sec-t">Test mail</div>
+    <div class="hint">Sends a mail right away with the saved SMTP settings and shows the mail server's answer.</div>
+    <div style="display:flex;gap:8px;margin-top:8px;max-width:560px"><input id="tmTo" value="${esc(SG.to)}" placeholder="Your address" oninput="SG.to=this.value;SG.test=''"><button onclick="SG.test='';A.testMail(SG.to).catch(()=>{})">${ic("mail")}Send test mail</button></div>
+    ${SG.errKey === "testMail" ? errHtml() : ""}${SG.test ? `<div class="msg ok" style="margin-top:8px">${ic("check")}<span>${esc(SG.test)}</span></div>` : ""}</div>` : "";
+  return headHtml + ro +
+    settingCard("smtp", "The mail server for all notifications. Without a host, no e-mail is sent.", `<div style="display:grid;grid-template-columns:1fr 120px;gap:0 12px;max-width:560px">
+      <div>${sField("Host", sIn("smtp", "host", 'class="mono" placeholder="smtp.example.corp"'))}</div><div>${sField("Port", sIn("smtp", "port", 'inputmode="numeric" placeholder="587"'))}</div></div>
+      <div style="max-width:560px">${sField("From", sIn("smtp", "from", 'placeholder="still-certs@example.corp"'))}
+      ${sField("Username", sIn("smtp", "username", 'autocomplete="off"'), "Optional. STARTTLS is used when the server offers it.")}
+      ${sField("Password", `<input type="password" autocomplete="new-password" value="${esc(SG.draft.smtp.password)}" placeholder="${sm.passwordSet ? "Unchanged" : "None"}" oninput="SG.draft.smtp.password=this.value">`, "Write-only. Leave empty to keep the current password.")}</div>`, testMail) +
+    settingCard("itSecurityMailbox", "Receives waiting Grant requests, escalations and 7-day Grant expiry warnings.", `<div style="max-width:560px"><input value="${esc(SG.draft.itSecurityMailbox)}" placeholder="it-security@example.corp" oninput="SG.draft.itSecurityMailbox=this.value"></div>`) +
+    settingCard("timeZone", "IANA time zone for Digests at 08:00 and the 3-working-day escalation. Users can override it for their own Digests.", `<div style="max-width:280px"><input class="mono" value="${esc(SG.draft.timeZone)}" placeholder="Europe/Berlin" oninput="SG.draft.timeZone=this.value"></div>`) +
+    settingCard("webhooks", "Receive the events of all Teams in their categories, e.g. a SIEM. Requests are signed with the webhook's secret (<span class=\"mono\">X-Still-Certs-Signature</span>). Secrets are write-only.", webhookRows()) +
+    settingCard("tickets", "Links Grants to change tickets. <span class=\"mono\">{key}</span> in the URL template is replaced by the ticket key.", `<div style="max-width:560px">
+      ${sField("System", sIn("tickets", "system", 'placeholder="Jira"'))}${sField("URL template", sIn("tickets", "urlTemplate", 'class="mono" placeholder="https://jira.example.corp/browse/{key}"'))}
+      ${sField("Key pattern", sIn("tickets", "keyPattern", 'class="mono" placeholder="^[A-Z][A-Z0-9_]+-[0-9]+$"'), "Regular expression ticket keys must match.")}
+      <label style="display:flex;gap:8px;align-items:center;color:var(--text);font-weight:400"><input type="checkbox" style="width:auto;height:auto" ${SG.draft.tickets.required ? "checked" : ""} onchange="SG.draft.tickets.required=this.checked"> Grant requests need a ticket</label></div>`) +
+    settingCard("triage", "Thresholds of IT-Security's Triage queues, in days. Empty or 0 uses the default.", `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:0 12px;max-width:720px">
+      ${TRIAGE_FIELDS.map(([f, l, h]) => `<div>${sField(l, sIn("triage", f, 'inputmode="numeric"'), h)}</div>`).join("")}</div>`);
+}
+
 // ---------- shell ----------
-const ROUTES = { grants: "grants", approvals: "approvals", certs: "certificates", teams: "teams", zones: "zones", profiles: "profiles", audit: "audit", notifications: "notifications", myNotifications: "me/notifications", requestGrant: "grants/new", profileEdit: "profiles/new", assignZone: "zones/new" };
+const ROUTES = { grants: "grants", approvals: "approvals", certs: "certificates", teams: "teams", zones: "zones", profiles: "profiles", audit: "audit", notifications: "notifications", settings: "settings", myNotifications: "me/notifications", requestGrant: "grants/new", profileEdit: "profiles/new", assignZone: "zones/new" };
 const DRAWER_HOME = { grant: "grants", cert: "certs", machine: "certs", profile: "profiles", team: "teams" };
 function fromHash(initial) {
   const h = decodeURIComponent(location.hash.replace(/^#\/?/, "")), i = h.indexOf("/"), kind = h.slice(0, i), id = h.slice(i + 1);
@@ -1451,7 +1546,7 @@ function toHash() { return "#/" + (drawer ? `${drawer.kind}/${encodeURIComponent
 function Console() {
   const pending = S.grants.filter(g => g.status === "pending").length;
   const nav = [["grants", "Grants", "grants"], ...(me().approver ? [["approvals", "Approvals", "inbox", pending]] : []), ["certs", "Certificates", "cert"], ["myNotifications", "My notifications", "bell"]];
-  const gov = [["teams", "Teams", "users"], ["zones", "Zones", "globe"], ["profiles", "Certificate Profiles", "sliders"], ...(canAudit() ? [["audit", "Audit log", "log"]] : []), ...(me().admin || me().auditor ? [["notifications", "Notifications", "mail"]] : [])];
+  const gov = [["teams", "Teams", "users"], ["zones", "Zones", "globe"], ["profiles", "Certificate Profiles", "sliders"], ...(canAudit() ? [["audit", "Audit log", "log"]] : []), ...(me().admin || me().auditor ? [["notifications", "Notifications", "mail"], ["settings", "Settings", "gear"]] : [])];
   const PARENT = { profileEdit: "profiles", requestGrant: "grants", assignZone: "zones" };
   if (page === "requestGrant" && !rq && me().teams.length) rq = newRq();
   if (page === "assignZone" && !zf && me().approver) zf = { name: "", team: "" };
@@ -1459,8 +1554,8 @@ function Console() {
   if ((page === "profileEdit" && !ed) || (page === "requestGrant" && !(rq && me().teams.includes(rq.team))) || (page === "assignZone" && !zf)) page = PARENT[page];
   if (!PARENT[page] && !nav.concat(gov).some(n => n[0] === page)) page = "grants";
   const navLink = ([k, l, icon, n]) => `<a href="#/${ROUTES[k]}" class="${page === k || PARENT[page] === k ? "on" : ""}" onclick="page='${k}';filter='all';ed=null;rq=null;zf=null;closeAll();return false">${ic(icon)}${l}${n ? `<span class="count">${n}</span>` : ""}</a>`;
-  const title = { grants: "Grants", approvals: "Approvals", certs: "Certificates", teams: "Teams", zones: "Zones", profiles: "Certificate Profiles", profileEdit: "Certificate Profiles", requestGrant: "Grants", assignZone: "Zones", audit: "Audit log", notifications: "Notifications", myNotifications: "My notifications" }[page];
-  const body = { grants: () => me().approver ? triagePage() : grantsPage(false), approvals: () => grantsPage(true), certs: certsPage, teams: teamsPage, zones: zonesPage, profiles: profilesPage, profileEdit: editorPage, requestGrant: requestPage, assignZone: assignPage, audit: auditPage, notifications: notificationsPage, myNotifications: myNotificationsPage }[page]();
+  const title = { grants: "Grants", approvals: "Approvals", certs: "Certificates", teams: "Teams", zones: "Zones", profiles: "Certificate Profiles", profileEdit: "Certificate Profiles", requestGrant: "Grants", assignZone: "Zones", audit: "Audit log", notifications: "Notifications", settings: "Settings", myNotifications: "My notifications" }[page];
+  const body = { grants: () => me().approver ? triagePage() : grantsPage(false), approvals: () => grantsPage(true), certs: certsPage, teams: teamsPage, zones: zonesPage, profiles: profilesPage, profileEdit: editorPage, requestGrant: requestPage, assignZone: assignPage, audit: auditPage, notifications: notificationsPage, settings: settingsPage, myNotifications: myNotificationsPage }[page]();
   const roles = [me().approver && "IT-Security", me().auditor && "Auditor", me().admin && "Admin"].filter(Boolean);
   const sub = [me().teams.length ? `Team${me().teams.length > 1 ? "s" : ""} ${me().teams.join(", ")}` : "", ...roles].filter(Boolean).join(" · ") || "No Team";
   return `<div class="shell theme-light"><nav class="side"><div class="brand"><span class="logo">${ic("shield", 17)}</span>still-certs</div>
@@ -1546,14 +1641,17 @@ async function start() {
   try { await Promise.all([load(), loadCA()]); } catch (e) { if (!(e instanceof AuthError)) messageScreen(`Could not load data: ${e.message}`); return; }
   fromHash(true); render();
 }
+function setTickets(t) {
+  t = t || {};
+  let pattern = null; try { pattern = t.keyPattern ? new RegExp(t.keyPattern) : null; } catch { pattern = null; }
+  TICKETS = { system: t.system || "Ticket", urlTemplate: t.urlTemplate || "", pattern, required: !!t.required };
+}
 async function boot() {
   try {
     const r = await fetch("/ui/config.json"); if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
     CFG = await r.json();
   } catch (e) { return signInScreen(`Could not load the sign-in configuration: ${e.message}`); }
-  const t = CFG.tickets || {};
-  let pattern = null; try { pattern = t.keyPattern ? new RegExp(t.keyPattern) : null; } catch { pattern = null; }
-  TICKETS = { system: t.system || "Ticket", urlTemplate: t.urlTemplate || "", pattern, required: !!t.required };
+  setTickets(CFG.tickets);
   const params = new URLSearchParams(location.search);
   if (params.get("code") || params.get("error")) {
     try { await callback(params); } catch (e) { history.replaceState(null, "", "/"); return signInScreen(e.message); }

@@ -242,6 +242,13 @@ var migrations = []string{
 		grant_id TEXT PRIMARY KEY REFERENCES grants(id),
 		escalated_at INTEGER NOT NULL
 	 );`,
+	// settings holds operational settings changed in the web console (ADR 0006); secrets are sealed.
+	`CREATE TABLE settings (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL,
+		updated_at INTEGER NOT NULL,
+		updated_by TEXT NOT NULL
+	 );`,
 }
 
 func migrate(db *sql.DB) error {

@@ -68,7 +68,7 @@ type digestSection struct {
 
 // sendDigests queues the Digests that are due. A user's first Digest of a rhythm only starts the clock.
 func (n *Notifier) sendDigests(ctx context.Context, tx *sql.Tx, now time.Time) error {
-	if n.mailer == nil {
+	if n.live().Mailer == nil {
 		return nil
 	}
 	subs, err := governance.Subscribers(ctx, tx, now)
@@ -76,7 +76,7 @@ func (n *Notifier) sendDigests(ctx context.Context, tx *sql.Tx, now time.Time) e
 		return err
 	}
 	for _, s := range subs {
-		loc := n.cfg.TimeZone
+		loc := n.live().TimeZone
 		if s.TimeZone != "" {
 			if l, err := time.LoadLocation(s.TimeZone); err == nil {
 				loc = l
@@ -251,6 +251,7 @@ func renderDigest(to string, d digest) (Mail, error) {
 
 // escalate raises grant.request_escalated once for each request waiting longer than EscalateAfterWorkingDays.
 func (n *Notifier) escalate(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	tz := n.live().TimeZone
 	rows, err := tx.QueryContext(ctx, `SELECT id, created_at FROM grants g WHERE status = 'pending'
 		AND NOT EXISTS (SELECT 1 FROM escalations e WHERE e.grant_id = g.id)`)
 	if err != nil {
@@ -269,7 +270,7 @@ func (n *Notifier) escalate(ctx context.Context, tx *sql.Tx, now time.Time) erro
 			return err
 		}
 		r.created = time.Unix(0, created).UTC()
-		if !now.Before(addWorkingDays(r.created, EscalateAfterWorkingDays, n.cfg.TimeZone)) {
+		if !now.Before(addWorkingDays(r.created, EscalateAfterWorkingDays, tz)) {
 			due = append(due, r)
 		}
 	}

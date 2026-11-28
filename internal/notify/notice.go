@@ -16,7 +16,7 @@ import (
 // it is routed. Team webhooks get one event per Grant.
 func (n *Notifier) noticeDeliveries(ctx context.Context, tx store.DBTX, ev audit.Event, g grantInfo, m message, noticeID string) ([]delivery, error) {
 	out, err := n.webhooks(ctx, tx, ev, g, n.aboutGrant(m, g))
-	if err != nil || n.mailer == nil {
+	if err != nil || n.live().Mailer == nil {
 		return out, err
 	}
 	var grants []grantInfo

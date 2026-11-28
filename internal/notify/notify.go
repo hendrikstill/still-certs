@@ -38,41 +38,56 @@ type Config struct {
 	// BaseURL is the external URL of still-certs, for deep links into the UI.
 	BaseURL      string
 	PollInterval time.Duration
-	Webhooks     []WebhookConfig
 	// HTTPClient sends webhooks; the default has a 10s timeout.
 	HTTPClient *http.Client
+	// Live returns the settings an Admin can change while still-certs runs (ADR 0006).
+	Live func() Live
+}
+
+// Live are the notification settings in effect right now.
+type Live struct {
+	// Mailer sends e-mail; nil disables it.
+	Mailer Mailer
 	// ITSecurityMailbox receives waiting requests, escalations and 7-day Grant expiry warnings.
 	ITSecurityMailbox string
 	// TimeZone is where Digests go out at 08:00 and working days are counted, unless a user overrides it.
 	TimeZone *time.Location
+	// Webhooks receive the events of all Teams in their categories.
+	Webhooks []WebhookConfig
 }
 
 type Notifier struct {
-	db     *sql.DB
-	audit  *audit.Log
-	clock  clock.Clock
-	mailer Mailer
-	teams  TeamWebhooks
-	cfg    Config
+	db    *sql.DB
+	audit *audit.Log
+	clock clock.Clock
+	teams TeamWebhooks
+	cfg   Config
 	// nextScan is when the warnings scan runs next; only the worker goroutine uses it.
 	nextScan time.Time
 	stop     context.CancelFunc
 	wg       sync.WaitGroup
 }
 
-// New returns a Notifier; a nil mailer disables e-mail.
-func New(db *sql.DB, log *audit.Log, c clock.Clock, mailer Mailer, teams TeamWebhooks, cfg Config) *Notifier {
+func New(db *sql.DB, log *audit.Log, c clock.Clock, teams TeamWebhooks, cfg Config) *Notifier {
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 2 * time.Second
 	}
-	if cfg.TimeZone == nil {
-		cfg.TimeZone = time.UTC
+	if cfg.Live == nil {
+		cfg.Live = func() Live { return Live{} }
 	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: webhookTimeout}
 	}
 	cfg.BaseURL = strings.TrimSuffix(cfg.BaseURL, "/")
-	return &Notifier{db: db, audit: log, clock: c, mailer: mailer, teams: teams, cfg: cfg}
+	return &Notifier{db: db, audit: log, clock: c, teams: teams, cfg: cfg}
+}
+
+func (n *Notifier) live() Live {
+	l := n.cfg.Live()
+	if l.TimeZone == nil {
+		l.TimeZone = time.UTC
+	}
+	return l
 }
 
 // Start runs the delivery loop until Close.
@@ -213,10 +228,11 @@ func (n *Notifier) send(ctx context.Context, d due) error {
 		if err := json.Unmarshal([]byte(d.payload), &m); err != nil {
 			return err
 		}
-		if n.mailer == nil {
+		mailer := n.live().Mailer
+		if mailer == nil {
 			return errNoMailer
 		}
-		return n.mailer.Send(m)
+		return mailer.Send(m)
 	}
 	return errUnknownChannel
 }

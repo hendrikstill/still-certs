@@ -27,6 +27,13 @@ ca:
   # commonName: "Example Corp"
   # rootKeyOut: "/var/lib/still-certs/root-key.pem"
 
+# Settings below (tickets, triage, notifications except pollInterval) can also be edited by Admins on the
+# console's Settings page. Every setting present in this file is locked there (ADR 0006); the page can export
+# console-made changes as YAML to commit here.
+console:
+  # true locks every setting in the console, so the running configuration is exactly this file.
+  settingsReadOnly: false
+
 # Optional: link Grants to change tickets. {key} is replaced by the ticket key.
 tickets:
   system: "Jira"

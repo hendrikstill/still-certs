@@ -170,7 +170,11 @@ func (e *env) start() {
 	srv := httptest.NewUnstartedServer(nil)
 	e.url = "http://" + srv.Listener.Addr().String()
 	e.cfg.ExternalURL = e.url
-	a, err := app.New(e.t.Context(), e.cfg, app.WithClock(e.clock), app.WithMailer(e.mail), app.WithHTTPClient(e.hooks.srv.Client()))
+	opts := []app.Option{app.WithClock(e.clock), app.WithHTTPClient(e.hooks.srv.Client())}
+	if e.mail != nil {
+		opts = append(opts, app.WithMailer(e.mail))
+	}
+	a, err := app.New(e.t.Context(), e.cfg, opts...)
 	if err != nil {
 		e.t.Fatal(err)
 	}

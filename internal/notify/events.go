@@ -142,8 +142,8 @@ func (n *Notifier) route(ctx context.Context, tx store.DBTX, ev audit.Event) ([]
 		return nil, err
 	}
 	out = append(out, hooks...)
-	if toMailbox && !mailedTo(out, n.cfg.ITSecurityMailbox) {
-		mail, err := render(n.cfg.ITSecurityMailbox, forMailbox, "You receive this as the IT-Security mailbox.")
+	if mailbox := n.live().ITSecurityMailbox; toMailbox && !mailedTo(out, mailbox) {
+		mail, err := render(mailbox, forMailbox, "You receive this as the IT-Security mailbox.")
 		if err != nil {
 			return nil, err
 		}
@@ -166,7 +166,7 @@ func (n *Notifier) aboutGrant(m message, g grantInfo) message {
 // mailboxMessage decides whether the IT-Security mailbox gets m: waiting and escalated requests, and of
 // warnings only the 7-day Grant expiry ones.
 func (n *Notifier) mailboxMessage(m message, d eventDetails) (bool, message) {
-	if n.cfg.ITSecurityMailbox == "" || n.mailer == nil {
+	if l := n.live(); l.ITSecurityMailbox == "" || l.Mailer == nil {
 		return false, m
 	}
 	if m.Approvers {
@@ -188,7 +188,7 @@ func mailedTo(ds []delivery, addr string) bool {
 // subscriptions delivers m to the Personal Subscriptions that want it now and queues it for those that
 // want it in a Digest. Waiting requests are listed in Digests from the Grants themselves, not queued.
 func (n *Notifier) subscriptions(ctx context.Context, tx store.DBTX, g grantInfo, m message, already []delivery) ([]delivery, error) {
-	if n.mailer == nil {
+	if n.live().Mailer == nil {
 		return nil, nil
 	}
 	subs, err := governance.Subscribers(ctx, tx, n.clock.Now())
@@ -299,7 +299,7 @@ func (n *Notifier) link(kind, id string) string { return n.cfg.BaseURL + "/#/" +
 
 // mailAll renders m for each address subscribed to its category.
 func (n *Notifier) mailAll(addresses []policy.NotificationAddress, grantID string, m message) ([]delivery, error) {
-	if n.mailer == nil {
+	if n.live().Mailer == nil {
 		return nil, nil
 	}
 	var out []delivery

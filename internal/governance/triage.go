@@ -17,7 +17,8 @@ type Triage struct {
 	IdleDays   int `yaml:"idleDays" json:"idleDays"`
 }
 
-func (t Triage) withDefaults() Triage {
+// WithDefaults fills thresholds that are not set.
+func (t Triage) WithDefaults() Triage {
 	for _, f := range []struct {
 		v   *int
 		def int
@@ -36,7 +37,7 @@ var Queues = []string{"pending", "stale", "ending", "wildcard", "unused", "idle"
 func (s *Service) queueCond(queue string) (string, []any, bool) {
 	now := s.clock.Now()
 	days := func(n int) int64 { return unix(now.Add(time.Duration(n) * 24 * time.Hour)) }
-	t := s.triage
+	t := s.live().Triage.WithDefaults()
 	active := "(status = '" + GrantApproved + "' AND (expires_at IS NULL OR expires_at > ?))"
 	switch queue {
 	case "pending":
@@ -96,7 +97,7 @@ func (s *Service) GrantQueueCounts(ctx context.Context, p identity.Principal) (G
 	if err := s.db.QueryRowContext(ctx, `SELECT `+strings.Join(cols, ", ")+` FROM grants`+w.String(), append(args, w.args...)...).Scan(dest...); err != nil {
 		return GrantQueues{}, err
 	}
-	out := GrantQueues{Counts: map[string]int{}, Thresholds: s.triage}
+	out := GrantQueues{Counts: map[string]int{}, Thresholds: s.live().Triage.WithDefaults()}
 	for i, q := range Queues {
 		out.Counts[q] = counts[i]
 	}

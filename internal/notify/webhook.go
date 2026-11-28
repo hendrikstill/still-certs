@@ -88,7 +88,7 @@ func (n *Notifier) webhooks(ctx context.Context, tx store.DBTX, ev audit.Event, 
 			out = append(out, d)
 		}
 	}
-	for _, w := range n.cfg.Webhooks {
+	for _, w := range n.live().Webhooks {
 		if slices.Contains(w.Categories, m.Category) {
 			d.recipient = "global:" + w.Name
 			out = append(out, d)
@@ -112,7 +112,7 @@ func (n *Notifier) target(ctx context.Context, recipient string) (string, []stri
 			}
 		}
 	case "global":
-		for _, w := range n.cfg.Webhooks {
+		for _, w := range n.live().Webhooks {
 			if w.Name == name {
 				return w.URL, []string{w.Secret}, nil
 			}

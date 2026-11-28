@@ -26,6 +26,7 @@ import (
 	"github.com/hendrikstill/still-certs/internal/notify"
 	"github.com/hendrikstill/still-certs/internal/policy"
 	"github.com/hendrikstill/still-certs/internal/seal"
+	"github.com/hendrikstill/still-certs/internal/settings"
 	"github.com/hendrikstill/still-certs/internal/store"
 	"github.com/hendrikstill/still-certs/internal/ui"
 )
@@ -45,6 +46,14 @@ type Config struct {
 	Triage governance.Triage `yaml:"triage"`
 	// Notifications configures e-mail delivery of domain events.
 	Notifications NotificationConfig `yaml:"notifications"`
+	Console       ConsoleConfig      `yaml:"console"`
+}
+
+// ConsoleConfig controls what the web console may change. Settings with a value in this file
+// are always locked in the console (ADR 0006).
+type ConsoleConfig struct {
+	// SettingsReadOnly locks every setting in the console, so the running configuration never drifts from Git.
+	SettingsReadOnly bool `yaml:"settingsReadOnly"`
 }
 
 type NotificationConfig struct {
@@ -143,9 +152,6 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, errors.New("externalURL is required")
 	}
 	base := strings.TrimSuffix(cfg.ExternalURL, "/")
-	if err := cfg.Tickets.Validate(); err != nil {
-		return nil, fmt.Errorf("tickets.keyPattern: %w", err)
-	}
 	sealer, err := seal.New(cfg.KeyEncryptionKey)
 	if err != nil {
 		return nil, err
@@ -158,38 +164,36 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("certificate authority: %w", err)
 	}
 	log := audit.New(a.db, a.clock)
-	a.gov = governance.New(a.db, log, a.clock, sealer, a.ca, base, cfg.Tickets, cfg.Triage)
+	set, err := settings.New(ctx, a.db, log, a.clock, sealer, settings.Values{SMTP: cfg.Notifications.SMTP, ITSecurityMailbox: cfg.Notifications.ITSecurityMailbox,
+		TimeZone: cfg.Notifications.TimeZone, Webhooks: cfg.Notifications.Webhooks, Tickets: cfg.Tickets, Triage: cfg.Triage}, cfg.Console.SettingsReadOnly)
+	if err != nil {
+		a.db.Close()
+		return nil, fmt.Errorf("settings: %w", err)
+	}
+	a.gov = governance.New(a.db, log, a.clock, sealer, a.ca, base, set.Governance)
 	auth, err := identity.New(ctx, identity.Config(cfg.OIDC), a.clock, a.gov)
 	if err != nil {
 		a.db.Close()
 		return nil, fmt.Errorf("oidc: %w", err)
 	}
 
-	if a.mailer == nil && cfg.Notifications.SMTP.Host != "" {
-		if a.mailer, err = notify.NewSMTP(cfg.Notifications.SMTP); err != nil {
-			a.db.Close()
-			return nil, fmt.Errorf("notifications: %w", err)
-		}
+	live := set.Notify
+	if a.mailer != nil {
+		live = func() notify.Live { l := set.Notify(); l.Mailer = a.mailer; return l }
 	}
-	if a.mailer == nil {
-		slog.Warn("notifications: smtp.host is not set, e-mail is disabled")
+	if live().Mailer == nil {
+		slog.Warn("notifications: SMTP is not set up, e-mail is disabled")
 	}
-	tz, err := time.LoadLocation(cfg.Notifications.TimeZone)
-	if err != nil {
-		a.db.Close()
-		return nil, fmt.Errorf("notifications.timeZone: %w", err)
-	}
-	a.notifier = notify.New(a.db, log, a.clock, a.mailer, a.gov, notify.Config{BaseURL: base, PollInterval: cfg.Notifications.PollInterval,
-		Webhooks: cfg.Notifications.Webhooks, HTTPClient: a.httpClient, ITSecurityMailbox: strings.ToLower(cfg.Notifications.ITSecurityMailbox), TimeZone: tz})
+	a.notifier = notify.New(a.db, log, a.clock, a.gov, notify.Config{BaseURL: base, PollInterval: cfg.Notifications.PollInterval, HTTPClient: a.httpClient, Live: live})
 	a.notifier.Start()
 
 	mux := http.NewServeMux()
 	mux.Handle("/acme/", acme.New(a.gov, a.db, a.clock, base))
-	mux.Handle("/api/", api.New(a.gov, auth, log, a.notifier))
+	mux.Handle("/api/", api.New(a.gov, auth, log, a.notifier, set))
 	mux.HandleFunc("GET /crl", a.crl)
 	mux.HandleFunc("GET /ca/root.pem", a.rootPEM)
 	mux.HandleFunc("GET /ca/issuing.pem", a.issuingPEM)
-	mux.Handle("/", ui.New(ui.Config{Issuer: cfg.OIDC.Issuer, ClientID: cfg.OIDC.ClientID, Tickets: cfg.Tickets}))
+	mux.Handle("/", ui.New(ui.Config{Issuer: cfg.OIDC.Issuer, ClientID: cfg.OIDC.ClientID, Tickets: set.Tickets}))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
 	a.handler = mux
 	return a, nil
