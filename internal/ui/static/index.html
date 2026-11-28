@@ -581,7 +581,7 @@ const A = {
     modal = null; await reload(); drawer = { kind: "team", id: r.id }; render(); toast(`Team ${r.displayName} registered`);
   }),
   notifyTeams: (n) => act(async () => {
-    const sel = [...TQ.sel.values()].filter(g => g.status === "approved");
+    const sel = noticeable();
     if (!n.subject.trim() || !n.text.trim()) throw new Error("Enter a subject and a text.");
     const d = await post("/grants/notice", { ids: sel.map(g => g.id), subject: n.subject.trim(), text: n.text.trim() });
     const failed = d.results.filter(r => !r.ok).map(r => ({ ...r, grant: TQ.sel.get(r.id) })), done = d.results.length - failed.length;
@@ -876,7 +876,7 @@ const MODALS = {
     <label>Comment <span class="faint" style="font-weight:400">(required, shared by all)</span></label><textarea id="mComment"></textarea>
     <label>Type <b>${gs.length}</b> to confirm</label><input id="mConfirm" inputmode="numeric" autocomplete="off">${errHtml()}</div>
     <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button ${redBtn} onclick="A.bulk('revoke', v('mComment'), { withCerts: document.getElementById('mCerts').checked, confirm: v('mConfirm') })">${ic("ban")}Revoke ${gs.length}</button></div>`; },
-  notifyTeams: (arg) => { const gs = [...TQ.sel.values()].filter(g => g.status === "approved"), teams = new Set(gs.map(g => g.team)).size, skipped = TQ.sel.size - gs.length;
+  notifyTeams: (arg) => { const gs = noticeable(), teams = new Set(gs.map(g => g.team)).size, skipped = TQ.sel.size - gs.length;
     return head("Notify Teams", `<div class="muted" style="font-size:13px">${gs.length} active Grant${gs.length === 1 ? "" : "s"} of ${teams} Team${teams === 1 ? "" : "s"}${skipped ? `, ${skipped} not active and skipped` : ""}</div>`) + `<div class="drawer-body">
     <p class="muted" style="margin:8px 0 0">Each Notification Address in category Warnings gets one mail listing its Grants; Team webhooks with Warnings get one event per Grant. Every Grant gets its own audit entry.</p>${bulkList(gs)}
     <label>Subject</label><input maxlength="200" value="${esc(arg.subject)}" oninput="modal.arg.subject=this.value" autofocus>
@@ -1042,6 +1042,7 @@ const NOTICE_TEMPLATES = {
   idle: ["Is your Grant still needed?", "No certificate was issued under the Grants below for a long time. If you no longer need them, tell IT-Security so they can be revoked."],
   wildcard: ["Review of your wildcard Grant", "IT-Security reviews wildcard Grants. Please confirm that you still need the wildcard below, or request a Grant for specific names instead."],
 };
+const noticeable = () => [...TQ.sel.values()].filter(g => g.status === "approved");
 function noticeDraft() { const [subject, text] = NOTICE_TEMPLATES[TQ.queue] || ["", ""]; return { subject, text }; }
 function triageQueue(k) { TQ.queue = k; TQ.sel.clear(); triageLoad(true); render(); }
 function triageSearch(val) { TQ.q = val; clearTimeout(TQ.timer); TQ.timer = setTimeout(() => triageLoad(true), 250); }
@@ -1070,7 +1071,7 @@ function triagePage() {
     <div class="card"><div class="toolbar"><b style="font-size:14px">${esc(cur[2])}</b><span class="faint">${TQ.loading ? "loading…" : ""}</span>
       <div style="margin-left:auto;width:320px"><input id="tqQ" placeholder="Filter by name, Team or ${esc(TICKETS.system)} key" value="${esc(TQ.q)}" oninput="triageSearch(this.value)"></div></div>
     ${sel.length ? `<div class="tbulk"><b>${sel.length} selected</b>${pend ? `<button onclick="openModal('bulkApprove')">${ic("check")}Approve…</button><button onclick="openModal('bulkReject')">Reject…</button>` : ""}
-      ${act ? `<button class="danger" onclick="openModal('bulkRevoke')">${ic("ban")}Revoke…</button>` : ""}${sel.some(g => g.status === "approved") ? `<button onclick="openModal('notifyTeams', noticeDraft())">${ic("mail")}Notify Teams…</button>` : ""}<button class="ghost" onclick="TQ.sel.clear();render()">Clear</button></div>` : ""}
+      ${act ? `<button class="danger" onclick="openModal('bulkRevoke')">${ic("ban")}Revoke…</button>` : ""}${noticeable().length ? `<button onclick="openModal('notifyTeams', noticeDraft())">${ic("mail")}Notify Teams…</button>` : ""}<button class="ghost" onclick="TQ.sel.clear();render()">Clear</button></div>` : ""}
     <div class="trow head"><input type="checkbox" title="Select all shown" ${TQ.items.length && TQ.items.every(g => TQ.sel.has(g.id)) ? "checked" : ""} onclick="triageToggleAll()">
       <span>Names</span><span>Team</span><span>Profile</span><span>Signals</span><span>${decide ? "Requested" : "Valid until"}</span></div>
     ${TQ.items.map(g => `<div class="trow ${TQ.sel.has(g.id) ? "sel" : ""}" onclick="openDrawer('grant','${jsq(g.id)}')"><input type="checkbox" ${TQ.sel.has(g.id) ? "checked" : ""} onclick="event.stopPropagation();triageToggle('${jsq(g.id)}')">

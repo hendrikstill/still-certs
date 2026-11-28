@@ -3,7 +3,6 @@ package governance
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"strings"
 	"unicode/utf8"
 
@@ -46,15 +45,14 @@ func (s *Service) NotifyTeams(ctx context.Context, p identity.Principal, n Notic
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		for _, id := range n.IDs {
 			r := BulkResult{ID: id, OK: true}
-			var status string
-			err := tx.QueryRowContext(ctx, `SELECT status FROM grants WHERE id = ?`, id).Scan(&status)
+			g, err := s.loadGrant(ctx, tx, id)
 			switch {
-			case errors.Is(err, sql.ErrNoRows):
-				r.OK, r.Error = false, "Grant not found"
+			case KindOf(err) == KindNotFound:
+				r.OK, r.Error = false, err.Error()
 			case err != nil:
 				return err
-			case status != GrantApproved:
-				r.OK, r.Error = false, "only active Grants can be noticed, this one is "+status
+			case !g.active():
+				r.OK, r.Error = false, "only active Grants can be noticed, this one is "+g.Status
 			default:
 				if err := s.audit.Append(ctx, tx, userActor(p), "grant.notice_sent", "grant:"+id,
 					map[string]any{"noticeId": noticeID, "subject": subject, "text": text}); err != nil {

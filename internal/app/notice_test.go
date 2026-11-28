@@ -67,3 +67,19 @@ func TestApproverNotifiesTeamsOfSelectedGrants(t *testing.T) {
 		t.Errorf("pending Grant was noticed: %+v", ev)
 	}
 }
+
+func TestNoticeSkipsExpiredGrants(t *testing.T) {
+	e := newEnv(t)
+	g := e.approvedGrant("shop", "shop.corp", "www.shop.corp")
+	e.clock.Advance(366 * 24 * time.Hour)
+
+	var res struct {
+		Results []struct {
+			OK bool `json:"ok"`
+		} `json:"results"`
+	}
+	e.call(e.approver(), "POST", "/api/v1/grants/notice", map[string]any{"ids": []string{g.ID}, "subject": "Renew", "text": "Please renew."}, http.StatusOK, &res)
+	if len(res.Results) != 1 || res.Results[0].OK {
+		t.Fatalf("expired Grant was noticed: %+v", res.Results)
+	}
+}
