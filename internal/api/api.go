@@ -51,6 +51,7 @@ func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log, 
 	a.handle("POST /api/v1/grants", a.requestGrant)
 	a.handle("GET /api/v1/grants/queues", a.grantQueues)
 	a.handle("POST /api/v1/grants/bulk", a.bulkGrants)
+	a.handle("POST /api/v1/grants/notice", a.notifyTeams)
 	a.handle("GET /api/v1/grants/{id}", a.getGrant)
 	a.handle("PATCH /api/v1/grants/{id}/notification-addresses", a.setNotificationCategories)
 	a.handle("POST /api/v1/grants/{id}/approve", a.approveGrant)
@@ -319,6 +320,15 @@ func (a *API) bulkGrants(r *http.Request, p identity.Principal) (int, any, error
 		return 0, nil, err
 	}
 	results, err := a.gov.BulkGrants(r.Context(), p, b)
+	return http.StatusOK, map[string]any{"results": results}, err
+}
+
+func (a *API) notifyTeams(r *http.Request, p identity.Principal) (int, any, error) {
+	var n governance.Notice
+	if err := decode(r, &n); err != nil {
+		return 0, nil, err
+	}
+	results, err := a.gov.NotifyTeams(r.Context(), p, n)
 	return http.StatusOK, map[string]any{"results": results}, err
 }
 

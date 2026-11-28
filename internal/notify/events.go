@@ -84,6 +84,9 @@ type eventDetails struct {
 	Warnings      []warning `json:"warnings"`
 	Justification string    `json:"justification"`
 	WorkingDays   int       `json:"workingDays"`
+	NoticeID      string    `json:"noticeId"`
+	Subject       string    `json:"subject"`
+	Text          string    `json:"text"`
 }
 
 // route maps an audit event to the deliveries it causes; most events cause none.
@@ -119,6 +122,9 @@ func (n *Notifier) route(ctx context.Context, tx store.DBTX, ev audit.Event) ([]
 	}
 	if err != nil {
 		return nil, err
+	}
+	if d.NoticeID != "" && ev.Action == "grant.notice_sent" {
+		return n.noticeDeliveries(ctx, tx, ev, g, m, d.NoticeID)
 	}
 	if ev.Action == "grant.approved" && g.ExpiresAt != nil {
 		m.Fields = append(m.Fields, [2]string{"Valid until", g.ExpiresAt.Format("2 Jan 2006")})
@@ -276,6 +282,8 @@ func (n *Notifier) compose(ev audit.Event, d eventDetails) (message, bool) {
 			m.Fields = append(m.Fields, [2]string{w.title(), w.detail()})
 		}
 		return m, true
+	case "grant.notice_sent":
+		return message{Category: Warnings, Subject: d.Subject, Intro: d.Text}, true
 	case "issuance.rejected":
 		machine := strings.TrimPrefix(ev.Actor, "acme-account:")
 		reason, _ := d.Reason.(string)

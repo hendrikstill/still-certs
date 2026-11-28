@@ -326,7 +326,8 @@ const ACTIONS = { "grant.requested": "requested Grant", "grant.approved": "appro
   "team.registered": "registered Team", "team.archived": "archived Team", "team.default_addresses_changed": "changed Default Notification Addresses of Team", "team.updated": "changed Team", "team.webhook_set": "set webhook of Team", "team.webhook_secret_rotated": "rotated webhook secret of Team", "team.webhook_removed": "removed webhook of Team",
   "grant.notification_categories_changed": "changed notification categories of Grant", "issuance.rejected": "was refused a certificate under Grant",
   "notification.failed": "gave up delivering a notification about", "grant.warnings_raised": "raised expiry warnings for Grant", "grant.request_escalated": "escalated waiting request for Grant", "subscription.changed": "changed Personal Subscription of",
-  "notification.resent": "resent a failed notification about", "notification.test_sent": "sent a test mail as" };
+  "notification.resent": "resent a failed notification about", "notification.test_sent": "sent a test mail as",
+  "grant.notice_sent": "notified the Team of Grant" };
 const CRL_REASONS = ["unspecified", "keyCompromise", "cACompromise", "affiliationChanged", "superseded", "cessationOfOperation", "certificateHold", "", "removeFromCRL", "privilegeWithdrawn", "aACompromise"];
 function evDetails(e) {
   const d = e.details || {}, out = [];
@@ -344,6 +345,7 @@ function evDetails(e) {
   if (e.action === "grant.warnings_raised") out.push((d.warnings || []).map(w => w.kind === "grant_expiry" ? `Grant expires in ${w.days}d` : w.kind === "renewal_overdue" ? `renewal overdue: ${w.serial}` : `${w.serial} expires in ${w.days}d`).join("; "));
   if (e.action === "notification.resent") out.push(`${d.channel === "webhook" ? "webhook" : "mail"} to ${d.recipient}`);
   if (e.action === "notification.test_sent") out.push(`to ${d.to}`);
+  if (e.action === "grant.notice_sent") out.push(`"${d.subject}"`);
   return out.filter(Boolean).join(" · ");
 }
 const REASON_LABEL = { unspecified: "Unspecified", keyCompromise: "Key compromise", cACompromise: "CA compromise", affiliationChanged: "Affiliation changed", superseded: "Superseded",
@@ -577,6 +579,14 @@ const A = {
     if (t.adminGroup.trim() && t.adminGroup.trim() === t.memberGroup.trim()) throw new Error("The Team Admin group must differ from the member group.");
     const r = await post("/teams", { id: t.id.trim(), displayName: t.displayName.trim(), memberGroup: t.memberGroup.trim(), adminGroup: t.adminGroup.trim() });
     modal = null; await reload(); drawer = { kind: "team", id: r.id }; render(); toast(`Team ${r.displayName} registered`);
+  }),
+  notifyTeams: (n) => act(async () => {
+    const sel = [...TQ.sel.values()].filter(g => g.status === "approved");
+    if (!n.subject.trim() || !n.text.trim()) throw new Error("Enter a subject and a text.");
+    const d = await post("/grants/notice", { ids: sel.map(g => g.id), subject: n.subject.trim(), text: n.text.trim() });
+    const failed = d.results.filter(r => !r.ok).map(r => ({ ...r, grant: TQ.sel.get(r.id) })), done = d.results.length - failed.length;
+    TQ.sel.clear(); modal = failed.length ? { kind: "bulkFailed", arg: { verb: "notified", done, failed } } : null;
+    render(); toast(`Notice sent for ${done} Grant${done === 1 ? "" : "s"}${failed.length ? `, ${failed.length} failed` : ""}`, failed.length && !done);
   }),
   setGrantCategories: (id, list) => act(async () => {
     const errs = addrProblems(list); if (errs.length) throw new Error(errs.join(" "));
@@ -866,6 +876,13 @@ const MODALS = {
     <label>Comment <span class="faint" style="font-weight:400">(required, shared by all)</span></label><textarea id="mComment"></textarea>
     <label>Type <b>${gs.length}</b> to confirm</label><input id="mConfirm" inputmode="numeric" autocomplete="off">${errHtml()}</div>
     <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button ${redBtn} onclick="A.bulk('revoke', v('mComment'), { withCerts: document.getElementById('mCerts').checked, confirm: v('mConfirm') })">${ic("ban")}Revoke ${gs.length}</button></div>`; },
+  notifyTeams: (arg) => { const gs = [...TQ.sel.values()].filter(g => g.status === "approved"), teams = new Set(gs.map(g => g.team)).size, skipped = TQ.sel.size - gs.length;
+    return head("Notify Teams", `<div class="muted" style="font-size:13px">${gs.length} active Grant${gs.length === 1 ? "" : "s"} of ${teams} Team${teams === 1 ? "" : "s"}${skipped ? `, ${skipped} not active and skipped` : ""}</div>`) + `<div class="drawer-body">
+    <p class="muted" style="margin:8px 0 0">Each Notification Address in category Warnings gets one mail listing its Grants; Team webhooks with Warnings get one event per Grant. Every Grant gets its own audit entry.</p>${bulkList(gs)}
+    <label>Subject</label><input maxlength="200" value="${esc(arg.subject)}" oninput="modal.arg.subject=this.value" autofocus>
+    <label>Text</label><textarea maxlength="4000" style="min-height:120px" oninput="modal.arg.text=this.value">${esc(arg.text)}</textarea>
+    <div class="hint">The Grants' names and links are added below the text.</div>${errHtml()}</div>
+    <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button class="primary" onclick="A.notifyTeams(modal.arg)">${ic("mail")}Send to ${teams} Team${teams === 1 ? "" : "s"}</button></div>`; },
   bulkFailed: (arg) => head(`${arg.failed.length} Grant${arg.failed.length === 1 ? "" : "s"} not ${arg.verb}`, `<div class="muted" style="font-size:13px">${arg.done} ${arg.verb}. The others were left unchanged.</div>`) + `<div class="drawer-body">
     <div class="tbulk-list">${arg.failed.map(r => `<div>${r.grant ? chips(r.grant.names) : `<span class="mono">${esc(r.id)}</span>`}<div style="padding:2px 0 0;border:0;color:var(--bad)">${esc(r.error)}</div></div>`).join("")}</div></div>
     <div class="drawer-foot"><button class="primary" onclick="closeModal()">Close</button></div>`,
@@ -1018,6 +1035,14 @@ function triageLoad(reset) {
     if (c) { TQ.counts = c.counts; TQ.th = c.thresholds; }
   }, e => { if (gen === TQ.gen) TQ.error = e.message; }).finally(() => { if (gen === TQ.gen) { TQ.loading = false; TQ.loaded = true; render(); } });
 }
+// Notice templates per Triage queue; IT-Security edits them before sending.
+const NOTICE_TEMPLATES = {
+  ending: ["Your Grant ends soon", "The Grants below end soon. If you still need them, request a Re-approval in still-certs before they end; otherwise their Machines cannot renew."],
+  unused: ["Your Grant was never used", "The Grants below were approved but no Machine was ever enrolled. Please enroll your Machines, or tell IT-Security so the Grants can be revoked."],
+  idle: ["Is your Grant still needed?", "No certificate was issued under the Grants below for a long time. If you no longer need them, tell IT-Security so they can be revoked."],
+  wildcard: ["Review of your wildcard Grant", "IT-Security reviews wildcard Grants. Please confirm that you still need the wildcard below, or request a Grant for specific names instead."],
+};
+function noticeDraft() { const [subject, text] = NOTICE_TEMPLATES[TQ.queue] || ["", ""]; return { subject, text }; }
 function triageQueue(k) { TQ.queue = k; TQ.sel.clear(); triageLoad(true); render(); }
 function triageSearch(val) { TQ.q = val; clearTimeout(TQ.timer); TQ.timer = setTimeout(() => triageLoad(true), 250); }
 function triageToggle(id) { if (TQ.sel.has(id)) TQ.sel.delete(id); else { const g = TQ.items.find(x => x.id === id); if (g) TQ.sel.set(id, g); } render(); }
@@ -1045,7 +1070,7 @@ function triagePage() {
     <div class="card"><div class="toolbar"><b style="font-size:14px">${esc(cur[2])}</b><span class="faint">${TQ.loading ? "loading…" : ""}</span>
       <div style="margin-left:auto;width:320px"><input id="tqQ" placeholder="Filter by name, Team or ${esc(TICKETS.system)} key" value="${esc(TQ.q)}" oninput="triageSearch(this.value)"></div></div>
     ${sel.length ? `<div class="tbulk"><b>${sel.length} selected</b>${pend ? `<button onclick="openModal('bulkApprove')">${ic("check")}Approve…</button><button onclick="openModal('bulkReject')">Reject…</button>` : ""}
-      ${act ? `<button class="danger" onclick="openModal('bulkRevoke')">${ic("ban")}Revoke…</button>` : ""}<button class="ghost" onclick="TQ.sel.clear();render()">Clear</button></div>` : ""}
+      ${act ? `<button class="danger" onclick="openModal('bulkRevoke')">${ic("ban")}Revoke…</button>` : ""}${sel.some(g => g.status === "approved") ? `<button onclick="openModal('notifyTeams', noticeDraft())">${ic("mail")}Notify Teams…</button>` : ""}<button class="ghost" onclick="TQ.sel.clear();render()">Clear</button></div>` : ""}
     <div class="trow head"><input type="checkbox" title="Select all shown" ${TQ.items.length && TQ.items.every(g => TQ.sel.has(g.id)) ? "checked" : ""} onclick="triageToggleAll()">
       <span>Names</span><span>Team</span><span>Profile</span><span>Signals</span><span>${decide ? "Requested" : "Valid until"}</span></div>
     ${TQ.items.map(g => `<div class="trow ${TQ.sel.has(g.id) ? "sel" : ""}" onclick="openDrawer('grant','${jsq(g.id)}')"><input type="checkbox" ${TQ.sel.has(g.id) ? "checked" : ""} onclick="event.stopPropagation();triageToggle('${jsq(g.id)}')">
