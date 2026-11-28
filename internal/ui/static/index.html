@@ -1449,7 +1449,7 @@ function notificationsPage() {
 }
 
 // ---------- settings (ADR 0006): file values lock, console values apply live ----------
-const SG = { data: null, draft: null, loading: false, error: "", errKey: "", to: "", test: "" };
+const SG = { data: null, draft: null, loading: false, error: "", errKey: "", to: "", test: "", sel: "smtp" };
 const SETTING_LABEL = { smtp: "SMTP", itSecurityMailbox: "IT-Security mailbox", timeZone: "Time zone", webhooks: "Global webhooks", tickets: "Ticket system", triage: "Triage thresholds" };
 const TRIAGE_FIELDS = [["staleDays", "Stale requests", "Pending requests older than this"], ["endingDays", "Ending soon", "Grants expiring within this"],
   ["unusedDays", "Unused", "Approved Grants without a Machine after this"], ["idleDays", "Idle", "Grants without an issuance for this long"]];
@@ -1476,14 +1476,34 @@ function loadSettings() {
   if (SG.loading) return; SG.loading = true; SG.error = "";
   api("/settings").then(d => setSettings(d), e => { SG.error = e.message; }).finally(() => { SG.loading = false; render(); });
 }
-const settingSource = (st) => st.source === "file" ? `<span class="chip">${ic("lock")} Config file</span>` : st.source === "console" ? `<span class="chip">Set in console</span>` : `<span class="chip">Default</span>`;
+const SETTING_GROUPS = [["E-mail", ["smtp", "itSecurityMailbox", "timeZone"]], ["Integrations", ["webhooks", "tickets"]], ["IT-Security", ["triage"]]];
+const settingPath = (k) => (["smtp", "itSecurityMailbox", "timeZone", "webhooks"].includes(k) ? "notifications." : "") + k;
+const SETTING_SRC = {
+  file: { label: "In Git", color: "#334155", bg: "#e2e8f0", why: (k) => `The config file sets this at <span class="mono">${settingPath(k)}</span>. Change it there and redeploy.` },
+  console: { label: "Console only", color: "#92400e", bg: "#fef3c7", why: () => "An Admin set this in the console. It is not in Git: export and commit it to pin it." },
+  default: { label: "Default", color: "#64748b", bg: "#f8fafc", why: () => "Nobody set this, so the built-in default applies." },
+};
+const settingPill = (st) => { const x = SETTING_SRC[st.source]; return `<span style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:600;color:${x.color};background:${x.bg};border-radius:999px;padding:1px 8px;white-space:nowrap">${st.source === "file" ? ic("lock") : ""}${x.label}</span>`; };
+function settingSummary(k) {
+  const v = SG.data.settings[k].value;
+  switch (k) {
+    case "smtp": return v.host ? `${v.host}:${v.port || 587} · from ${v.from}${v.passwordSet ? " · password set" : ""}` : "Not set up: no e-mail is sent";
+    case "itSecurityMailbox": return v || "None";
+    case "timeZone": return v;
+    case "webhooks": return v.length ? v.map(w => w.name).join(", ") : "None";
+    case "tickets": return v.system ? `${v.system}${v.required ? ", ticket required" : ""}` : "None";
+    case "triage": return `stale ${v.staleDays}d · ending ${v.endingDays}d · unused ${v.unusedDays}d · idle ${v.idleDays}d`;
+  }
+}
 function settingCard(k, desc, fields, extra) {
   const st = SG.data.settings[k], ro = st.locked || !me().admin, dis = ro ? "disabled" : "";
   const foot = ro ? (st.source === "file" ? `<div class="hint" style="margin-top:12px">${ic("lock")} Managed in the config file. Change it there.</div>` : "")
     : `${SG.errKey === k ? errHtml() : ""}<div style="display:flex;gap:8px;margin-top:14px"><button class="primary" onclick="A.saveSetting('${k}')">${ic("check")}Save</button>
       <button onclick="SG.draft['${k}']=settingDraft('${k}',SG.data.settings['${k}'].value);SG.errKey='';render()">Discard changes</button>
       ${st.source === "console" ? `<button class="ghost" style="margin-left:auto" onclick="openModal('resetSetting','${k}')">Reset to default</button>` : ""}</div>`;
-  return `<div class="card" style="padding:16px 20px;margin-bottom:16px"><div style="display:flex;align-items:center;gap:10px"><div class="form-sec-t" style="margin:0">${SETTING_LABEL[k]}</div>${settingSource(st)}</div>
+  const x = SETTING_SRC[st.source];
+  return `<div class="card" style="padding:14px 20px;margin-bottom:12px;display:flex;gap:12px;align-items:center;background:${x.bg}">${settingPill(st)}<span style="font-size:13px">${x.why(k)}</span></div>
+    <div class="card" style="padding:16px 20px"><div class="form-sec-t" style="margin:0">${SETTING_LABEL[k]}</div>
     <div class="hint">${desc}</div><fieldset ${dis} style="border:0;padding:0;margin:0">${fields}</fieldset>${foot}${extra || ""}</div>`;
 }
 const sIn = (k, f, attrs) => `<input ${attrs || ""} value="${esc(SG.draft[k][f] ?? "")}" oninput="SG.draft['${k}']['${f}']=this.value">`;
@@ -1503,7 +1523,9 @@ function webhookRows() {
 }
 function settingsPage() {
   if (!SG.data && !SG.loading && !SG.error) loadSettings();
-  const headHtml = `<div class="page-head"><div><h1>Settings</h1><p>Settings in the config file are locked here. Changes made here apply right away and are audited.</p></div>
+  const c = { file: 0, console: 0, default: 0 };
+  if (SG.data) for (const k in SG.data.settings) c[SG.data.settings[k].source]++;
+  const headHtml = `<div class="page-head"><div><h1>Settings</h1><p>${SG.data ? `${c.file} from the config file · ${c.console} set in the console · ${c.default} default. ` : ""}Changes made here apply right away and are audited.</p></div>
     ${SG.data ? `<button style="margin-left:auto" onclick="A.exportSettings()">${ic("download")}Export as YAML</button>` : ""}</div>`;
   if (!SG.data) return headHtml + `<div class="card"><div class="empty">${SG.error ? esc(SG.error) : "Loading"}</div></div>`;
   const ro = SG.data.readOnly ? `<div class="note" style="margin:0 0 16px">${ic("lock")}<span>All settings are read-only: <span class="mono">console.settingsReadOnly</span> is set in the config file.</span></div>`
@@ -1513,22 +1535,29 @@ function settingsPage() {
     <div class="hint">Sends a mail right away with the saved SMTP settings and shows the mail server's answer.</div>
     <div style="display:flex;gap:8px;margin-top:8px;max-width:560px"><input id="tmTo" value="${esc(SG.to)}" placeholder="Your address" oninput="SG.to=this.value;SG.test=''"><button onclick="SG.test='';A.testMail(SG.to).catch(()=>{})">${ic("mail")}Send test mail</button></div>
     ${SG.errKey === "testMail" ? errHtml() : ""}${SG.test ? `<div class="msg ok" style="margin-top:8px">${ic("check")}<span>${esc(SG.test)}</span></div>` : ""}</div>` : "";
-  return headHtml + ro +
-    settingCard("smtp", "The mail server for all notifications. Without a host, no e-mail is sent.", `<div style="display:grid;grid-template-columns:1fr 120px;gap:0 12px;max-width:560px">
+  const forms = {
+    smtp: () => settingCard("smtp", "The mail server for all notifications. Without a host, no e-mail is sent.", `<div style="display:grid;grid-template-columns:1fr 120px;gap:0 12px;max-width:560px">
       <div>${sField("Host", sIn("smtp", "host", 'class="mono" placeholder="smtp.example.corp"'))}</div><div>${sField("Port", sIn("smtp", "port", 'inputmode="numeric" placeholder="587"'))}</div></div>
       <div style="max-width:560px">${sField("From", sIn("smtp", "from", 'placeholder="still-certs@example.corp"'))}
       ${sField("Username", sIn("smtp", "username", 'autocomplete="off"'), "Optional. STARTTLS is used when the server offers it.")}
       ${sField("Password", `<input type="password" autocomplete="new-password" value="${esc(SG.draft.smtp.password)}" placeholder="${sm.passwordSet ? "Unchanged" : "None"}" ${SG.draft.smtp.removePassword ? "disabled" : ""} oninput="SG.draft.smtp.password=this.value">`, "Write-only. Leave empty to keep the current password.")}
-      ${sm.passwordSet ? `<label style="display:flex;gap:8px;align-items:center;color:var(--text);font-weight:400"><input type="checkbox" style="width:auto;height:auto" ${SG.draft.smtp.removePassword ? "checked" : ""} onchange="SG.draft.smtp.removePassword=this.checked;render()"> Remove the password</label>` : ""}</div>`, testMail) +
-    settingCard("itSecurityMailbox", "Receives waiting Grant requests, escalations and 7-day Grant expiry warnings.", `<div style="max-width:560px"><input value="${esc(SG.draft.itSecurityMailbox)}" placeholder="it-security@example.corp" oninput="SG.draft.itSecurityMailbox=this.value"></div>`) +
-    settingCard("timeZone", "IANA time zone for Digests at 08:00 and the 3-working-day escalation. Users can override it for their own Digests.", `<div style="max-width:280px"><input class="mono" value="${esc(SG.draft.timeZone)}" placeholder="Europe/Berlin" oninput="SG.draft.timeZone=this.value"></div>`) +
-    settingCard("webhooks", "Receive the events of all Teams in their categories, e.g. a SIEM. Requests are signed with the webhook's secret (<span class=\"mono\">X-Still-Certs-Signature</span>). Secrets are write-only.", webhookRows()) +
-    settingCard("tickets", "Links Grants to change tickets. <span class=\"mono\">{key}</span> in the URL template is replaced by the ticket key.", `<div style="max-width:560px">
+      ${sm.passwordSet ? `<label style="display:flex;gap:8px;align-items:center;color:var(--text);font-weight:400"><input type="checkbox" style="width:auto;height:auto" ${SG.draft.smtp.removePassword ? "checked" : ""} onchange="SG.draft.smtp.removePassword=this.checked;render()"> Remove the password</label>` : ""}</div>`, testMail),
+    itSecurityMailbox: () => settingCard("itSecurityMailbox", "Receives waiting Grant requests, escalations and 7-day Grant expiry warnings.", `<div style="max-width:560px"><input value="${esc(SG.draft.itSecurityMailbox)}" placeholder="it-security@example.corp" oninput="SG.draft.itSecurityMailbox=this.value"></div>`),
+    timeZone: () => settingCard("timeZone", "IANA time zone for Digests at 08:00 and the 3-working-day escalation. Users can override it for their own Digests.", `<div style="max-width:280px"><input class="mono" value="${esc(SG.draft.timeZone)}" placeholder="Europe/Berlin" oninput="SG.draft.timeZone=this.value"></div>`),
+    webhooks: () => settingCard("webhooks", "Receive the events of all Teams in their categories, e.g. a SIEM. Requests are signed with the webhook's secret (<span class=\"mono\">X-Still-Certs-Signature</span>). Secrets are write-only.", webhookRows()),
+    tickets: () => settingCard("tickets", "Links Grants to change tickets. <span class=\"mono\">{key}</span> in the URL template is replaced by the ticket key.", `<div style="max-width:560px">
       ${sField("System", sIn("tickets", "system", 'placeholder="Jira"'))}${sField("URL template", sIn("tickets", "urlTemplate", 'class="mono" placeholder="https://jira.example.corp/browse/{key}"'))}
       ${sField("Key pattern", sIn("tickets", "keyPattern", 'class="mono" placeholder="^[A-Z][A-Z0-9_]+-[0-9]+$"'), "Regular expression ticket keys must match.")}
-      <label style="display:flex;gap:8px;align-items:center;color:var(--text);font-weight:400"><input type="checkbox" style="width:auto;height:auto" ${SG.draft.tickets.required ? "checked" : ""} onchange="SG.draft.tickets.required=this.checked"> Grant requests need a ticket</label></div>`) +
-    settingCard("triage", "Thresholds of IT-Security's Triage queues, in days. Empty or 0 uses the default.", `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:0 12px;max-width:720px">
-      ${TRIAGE_FIELDS.map(([f, l, h]) => `<div>${sField(l, sIn("triage", f, 'inputmode="numeric"'), h)}</div>`).join("")}</div>`);
+      <label style="display:flex;gap:8px;align-items:center;color:var(--text);font-weight:400"><input type="checkbox" style="width:auto;height:auto" ${SG.draft.tickets.required ? "checked" : ""} onchange="SG.draft.tickets.required=this.checked"> Grant requests need a ticket</label></div>`),
+    triage: () => settingCard("triage", "Thresholds of IT-Security's Triage queues, in days. Empty or 0 uses the default.", `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:0 12px;max-width:720px">
+      ${TRIAGE_FIELDS.map(([f, l, h]) => `<div>${sField(l, sIn("triage", f, 'inputmode="numeric"'), h)}</div>`).join("")}</div>`),
+  };
+  const sel = forms[SG.sel] ? SG.sel : "smtp";
+  const item = (k) => `<a href="#" onclick="SG.sel='${k}';SG.errKey='';render();return false" style="display:flex;align-items:center;gap:10px;padding:10px 14px;border-left:3px solid ${sel === k ? "var(--accent)" : "transparent"};background:${sel === k ? "#f1f5f9" : "transparent"};color:var(--text);text-decoration:none">
+    <div style="flex:1;min-width:0"><div style="font-weight:600;font-size:13.5px">${SETTING_LABEL[k]}</div><div class="faint" style="font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(settingSummary(k))}</div></div>${settingPill(SG.data.settings[k])}</a>`;
+  return headHtml + ro + `<div style="display:grid;grid-template-columns:300px minmax(0,1fr);gap:16px;align-items:start">
+    <div class="card" style="padding:6px 0">${SETTING_GROUPS.map(([g, ks]) => `<div class="nav-label" style="padding:10px 14px 4px;margin:0">${g}</div>${ks.map(item).join("")}`).join("")}</div>
+    <div>${forms[sel]()}</div></div>`;
 }
 
 // ---------- shell ----------
