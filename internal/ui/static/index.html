@@ -240,6 +240,9 @@
 "use strict";
 // ---------- icons (inline line icons) ----------
 const ICONS = {
+  bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+  mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>',
   eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
   shield: '<path d="M12 3 4.5 6v5.5c0 4.5 3.2 8.3 7.5 9.5 4.3-1.2 7.5-5 7.5-9.5V6L12 3z"/><path d="m9 12 2 2 4-4"/>',
   grants: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
@@ -322,7 +325,8 @@ const ACTIONS = { "grant.requested": "requested Grant", "grant.approved": "appro
   "eab_token.created": "created EAB Token", "eab_token.revoked": "revoked EAB Token", "zone.assigned": "assigned Zone", "profile.created": "created Profile",
   "team.registered": "registered Team", "team.archived": "archived Team", "team.default_addresses_changed": "changed Default Notification Addresses of Team", "team.updated": "changed Team", "team.webhook_set": "set webhook of Team", "team.webhook_secret_rotated": "rotated webhook secret of Team", "team.webhook_removed": "removed webhook of Team",
   "grant.notification_categories_changed": "changed notification categories of Grant", "issuance.rejected": "was refused a certificate under Grant",
-  "notification.failed": "gave up delivering a notification about", "grant.warnings_raised": "raised expiry warnings for Grant", "grant.request_escalated": "escalated waiting request for Grant", "subscription.changed": "changed Personal Subscription of" };
+  "notification.failed": "gave up delivering a notification about", "grant.warnings_raised": "raised expiry warnings for Grant", "grant.request_escalated": "escalated waiting request for Grant", "subscription.changed": "changed Personal Subscription of",
+  "notification.resent": "resent a failed notification about", "notification.test_sent": "sent a test mail as" };
 const CRL_REASONS = ["unspecified", "keyCompromise", "cACompromise", "affiliationChanged", "superseded", "cessationOfOperation", "certificateHold", "", "removeFromCRL", "privilegeWithdrawn", "aACompromise"];
 function evDetails(e) {
   const d = e.details || {}, out = [];
@@ -338,6 +342,8 @@ function evDetails(e) {
   if (e.action === "issuance.rejected" && d.reason) out.push(d.reason);
   if (e.action === "notification.failed") out.push(`${d.channel} to ${d.recipient}: ${d.error}`);
   if (e.action === "grant.warnings_raised") out.push((d.warnings || []).map(w => w.kind === "grant_expiry" ? `Grant expires in ${w.days}d` : w.kind === "renewal_overdue" ? `renewal overdue: ${w.serial}` : `${w.serial} expires in ${w.days}d`).join("; "));
+  if (e.action === "notification.resent") out.push(`${d.channel === "webhook" ? "webhook" : "mail"} to ${d.recipient}`);
+  if (e.action === "notification.test_sent") out.push(`to ${d.to}`);
   return out.filter(Boolean).join(" · ");
 }
 const REASON_LABEL = { unspecified: "Unspecified", keyCompromise: "Key compromise", cACompromise: "CA compromise", affiliationChanged: "Affiliation changed", superseded: "Superseded",
@@ -587,6 +593,25 @@ const A = {
     const r = await api(`/teams/${encodeURIComponent(id)}`, { method: "PUT", body: { displayName: t.displayName.trim(), memberGroup: t.memberGroup.trim(), adminGroup: t.adminGroup.trim() } });
     modal = null; await reload(); toast(`Team ${r.displayName || r.id} saved`);
   }),
+  setWebhook: (team, w) => act(async () => {
+    if (!/^https:\/\/\S+$/.test(w.url.trim())) throw new Error("The webhook URL must start with https://.");
+    if (!w.categories.length) throw new Error("Choose at least one category.");
+    const r = await api(`/teams/${encodeURIComponent(team)}/webhook`, { method: "PUT", body: { url: w.url.trim(), categories: w.categories } });
+    await reload(); modal = r.secret ? { kind: "webhookSecret", arg: { team, secret: r.secret, fresh: true } } : null; render(); toast(r.secret ? "Webhook created" : "Webhook saved");
+  }),
+  rotateWebhook: (team) => act(async () => {
+    const r = await post(`/teams/${encodeURIComponent(team)}/webhook/rotate`); await reload(); modal = { kind: "webhookSecret", arg: { team, secret: r.secret } }; render(); toast("Webhook secret rotated");
+  }),
+  removeWebhook: (team) => act(async () => { await api(`/teams/${encodeURIComponent(team)}/webhook`, { method: "DELETE" }); modal = null; await reload(); toast("Webhook removed"); }),
+  saveSubscription: () => act(async () => {
+    const f = NF.draft;
+    NF.data = await api("/me/notifications", { method: "PUT", body: { teams: f.teams, categories: f.categories, timeZone: f.timeZone.trim() } });
+    NF.draft = draftOf(NF.data); render(); toast("Personal Subscription saved");
+  }),
+  resend: (id) => act(async () => { await post(`/notifications/deliveries/${encodeURIComponent(id)}/resend`); loadDeliveries(); toast("Queued for delivery again"); }),
+  testMail: (to) => act(async () => {
+    const r = await post("/notifications/test-mail", { to: to.trim() }); DL.test = { ok: true, msg: `Test mail accepted by the mail server for ${r.to}.` }; render(); toast("Test mail sent");
+  }),
   archiveTeam: (id) => act(async () => { await post(`/teams/${encodeURIComponent(id)}/archive`); modal = null; await reload(); toast(`Team ${teamName(id)} archived`); }),
   enroll: (id) => act(async () => { const tok = await post(`/grants/${id}/eab-tokens`); delete LZ["eab:" + id]; delete LZ["act:" + id]; eabTab = "certbot"; modal = { kind: "eab", arg: { id, tok } }; errMsg = ""; render(); }),
   assignZone: (name, team) => act(async () => {
@@ -804,10 +829,21 @@ function teamDrawer(id) {
     ${t.addresses.length ? t.addresses.map(a => `<div class="list-row">${esc(a.address)} <span class="faint" style="font-size:12px">${a.categories.map(catName).join(" · ")}</span></div>`).join("") : '<div class="faint">None. New Grant requests start without addresses.</div>'}
     <div class="hint" style="margin-top:6px">Prefill the Notification Addresses of new Grant requests. Changing them does not change existing Grants.</div>
     ${isTeamAdmin(t.id) && !t.archived ? `<button style="margin-top:10px" onclick="openModal('teamAddresses',{id:'${jsq(t.id)}'})">${ic("edit")}Edit addresses</button>` : ""}
+    <div class="section-t">Webhook</div>
+    ${webhookSection(t, L.data.webhook)}
     <div class="section-t">Members seen (${seen.length})</div>
     ${seen.length ? `<table style="font-size:13px"><tr><th>Subject</th><th>Last signed in</th></tr>${seen.map(m => `<tr><td>${esc(m.sub)}</td><td class="muted">${ago(m.t)} <span class="faint">(${fmtT(m.t)})</span></td></tr>`).join("")}</table>`
       : '<div class="faint">No member has signed in yet. Check that the member group is the exact value your identity provider puts in the token.</div>'}
   </div><div class="drawer-foot">${canRegisterTeams() && !t.archived ? `<button class="danger" onclick="openModal('archiveTeam','${jsq(t.id)}')">Archive Team</button>` : ""}<button onclick="closeAll()">Close</button></div>`;
+}
+function webhookSection(t, w) {
+  const admin = isTeamAdmin(t.id) && !t.archived;
+  if (!w) return `<div class="faint">None. Notifications go by e-mail only.</div>
+    <div class="hint" style="margin-top:6px">A webhook receives every notification about this Team's Grants as a signed JSON POST, e.g. for a chat channel or ticket system.</div>
+    ${admin ? `<button style="margin-top:10px" onclick="openModal('teamWebhook',{id:'${jsq(t.id)}'})">${ic("plus")}Add webhook</button>` : ""}`;
+  return `<dl class="kv"><dt>URL</dt><dd class="mono" style="font-size:12.5px;word-break:break-all">${esc(w.url)}</dd><dt>Categories</dt><dd>${w.categories.map(catName).join(" · ")}</dd>
+      <dt>Secret</dt><dd>${w.rotatedAt ? `Rotated ${fmtT(dt(w.rotatedAt))}` : `Created ${fmtT(dt(w.createdAt))}`}${w.previousSecretExpiresAt && dt(w.previousSecretExpiresAt) > NOW ? `<div class="faint" style="font-size:12px">Previous secret still signs until ${fmtT(dt(w.previousSecretExpiresAt))}</div>` : ""}</dd></dl>
+    ${admin ? `<div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap"><button onclick="openModal('teamWebhook',{id:'${jsq(t.id)}'})">${ic("edit")}Edit</button><button onclick="openModal('rotateWebhook','${jsq(t.id)}')">${ic("refresh")}Rotate secret</button><button class="danger" onclick="openModal('removeWebhook','${jsq(t.id)}')">Remove</button></div>` : ""}`;
 }
 const NO_GROUP = "No member group mapped. Nobody can act for this Team until one is set.";
 const teamBadges = (t) => (t.archived ? status("expired", "Archived") : status("valid", "Active")) + (t.orphaned ? " " + status("expiring", "Orphaned") : "");
@@ -889,6 +925,26 @@ const MODALS = {
     ${addrEditor("modal", true)}
     <div class="hint" style="margin-top:8px">Takes effect immediately. Adding or removing an address needs a Grant Revision approved by IT-Security.</div>${errHtml()}</div>
     <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button class="primary" onclick="A.setGrantCategories('${jsq(arg.id)}', modal.arg.v)">${ic("check")}Save</button></div>`,
+  teamWebhook: (arg) => {
+    if (arg.url === undefined) { const w = LZ["team:" + arg.id]?.data?.webhook; Object.assign(arg, { url: w?.url || "", categories: w ? [...w.categories] : CATS.map(c => c[0]), exists: !!w }); }
+    return head(arg.exists ? "Edit webhook" : "Add webhook", `<div class="muted" style="font-size:13px">Team ${esc(teamName(arg.id))}</div>`) + `<div class="drawer-body">
+    <label>URL</label><input class="mono" value="${esc(arg.url)}" placeholder="https://hooks.example.corp/still-certs" oninput="modal.arg.url=this.value" autofocus>
+    <div class="hint">Must be https://. still-certs POSTs JSON and retries for up to 24 hours.</div>
+    <label>Categories</label>${CATS.map(([k, l, d]) => `<label style="display:flex;gap:8px;align-items:center;color:var(--text);font-weight:400;margin-top:6px"><input type="checkbox" style="width:auto;height:auto" ${arg.categories.includes(k) ? "checked" : ""}
+      onchange="const c=modal.arg.categories;this.checked?c.push('${k}'):c.splice(c.indexOf('${k}'),1)"> ${l} <span class="faint" style="font-size:12px">${esc(d)}</span></label>`).join("")}
+    ${arg.exists ? "" : `<div class="hint" style="margin-top:10px">The signing secret is shown once after saving.</div>`}${errHtml()}</div>
+    <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button class="primary" onclick="A.setWebhook('${jsq(arg.id)}', modal.arg)">${ic("check")}Save</button></div>`; },
+  webhookSecret: (arg) => head(arg.fresh ? "Webhook created" : "New webhook secret", `<div class="muted" style="font-size:13px">Team ${esc(teamName(arg.team))}</div>`) + `<div class="drawer-body">
+    <div class="note">${ic("alert")}<span>Copy the secret now. It is not shown again.</span></div>
+    <div class="secret">${esc(arg.secret)}<button onclick="copyText(this.parentNode.firstChild.textContent,'Secret')">${ic("copy")}Copy</button></div>
+    <div class="hint">Verify <span class="mono">X-Still-Certs-Signature: t=&lt;unix&gt;,v1=&lt;hex&gt;</span>: HMAC-SHA256 with this secret over <span class="mono">&lt;t&gt;.&lt;body&gt;</span>. ${arg.fresh ? "" : "The previous secret also signs for the next 24 hours, so you can switch the receiver without losing deliveries."}</div></div>
+    <div class="drawer-foot"><button class="primary" onclick="closeModal()">Done</button></div>`,
+  rotateWebhook: (team) => head("Rotate webhook secret", `<div class="muted" style="font-size:13px">Team ${esc(teamName(team))}</div>`) + `<div class="drawer-body">
+    <p class="muted">A new secret is issued. For 24 hours every delivery carries signatures of both secrets, then only the new one.</p>${errHtml()}</div>
+    <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button class="primary" onclick="A.rotateWebhook('${jsq(team)}')">${ic("refresh")}Rotate</button></div>`,
+  removeWebhook: (team) => head("Remove webhook", `<div class="muted" style="font-size:13px">Team ${esc(teamName(team))}</div>`) + `<div class="drawer-body">
+    <p class="muted">No more notifications are posted to it. E-mail notifications are not affected.</p>${errHtml()}</div>
+    <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button ${redBtn} onclick="A.removeWebhook('${jsq(team)}')">Remove webhook</button></div>`,
   archiveTeam: (id) => { const z = S.zones.filter(x => x.team === id).length, g = S.grants.filter(x => x.team === id && (x.status === "approved" || x.status === "pending")).length;
     return head("Archive Team", `<div class="muted" style="font-size:13px">${esc(teamName(id))} <span class="mono faint">${esc(id)}</span></div>`) + `<div class="drawer-body">
     <p class="muted">An archived Team can no longer request Grants or own Zones. It is never deleted, so its history stays resolvable.</p>
@@ -1293,8 +1349,68 @@ function auditPage() {
       ${S.auditNext ? `<button style="margin-left:auto" ${moreAudit.busy ? "disabled" : ""} onclick="moreAudit()">${moreAudit.busy ? "Loading" : "Load older events"}</button>` : ""}</div></div>`;
 }
 
+// ---------- notifications ----------
+const RHYTHMS = [["immediate", "Immediately"], ["daily", "Daily digest"], ["weekly", "Weekly digest"], ["off", "Off"]];
+const NF = { data: null, draft: null, error: "", loading: false };
+const draftOf = (d) => ({ teams: [...(d.teams || [])], categories: Object.fromEntries(CATS.map(([k]) => [k, d.categories?.[k] || "off"])), timeZone: d.timeZone || "" });
+function loadSubscription() {
+  if (NF.loading) return; NF.loading = true; NF.error = "";
+  api("/me/notifications").then(d => { NF.data = d; NF.draft = draftOf(d); }, e => { NF.error = e.message; }).finally(() => { NF.loading = false; render(); });
+}
+function myNotificationsPage() {
+  if (!NF.data && !NF.loading && !NF.error) loadSubscription();
+  const hd = `<div class="page-head"><div><h1>My notifications</h1><p>Your Personal Subscription: what still-certs mails you, and how often.</p></div></div>`;
+  if (!NF.draft) return hd + `<div class="card"><div class="empty">${NF.error ? esc(NF.error) : "Loading"}</div></div>`;
+  const d = NF.data, f = NF.draft, teams = me().approver || me().admin || me().auditor ? allTeams() : me().teams;
+  const noMail = !d.email;
+  return hd + `${noMail ? `<div class="banner warn">${ic("alert")}<span><b>No e-mail address.</b> Your identity provider sends no verified e-mail claim, so still-certs cannot mail you.</span></div>` : ""}
+    ${d.default ? `<div class="note" style="margin-bottom:14px">${ic("bell")}<span>You are on the ${me().approver ? "IT-Security default: Security immediately, everything else in a daily digest" : "default: nothing"}. Saving makes these settings your own.</span></div>` : ""}
+    <div class="card" style="padding:18px 20px;max-width:760px">
+    <div class="form-sec-t">Sent to</div><div style="margin:6px 0 14px">${noMail ? '<span class="faint">No address</span>' : esc(d.email)} <span class="faint" style="font-size:12px">from your identity provider</span></div>
+    <div class="form-sec-t">Categories</div>
+    <table style="font-size:13.5px;margin-top:6px"><tr><th>Category</th><th style="width:200px">Rhythm</th></tr>
+    ${CATS.map(([k, l, desc]) => `<tr><td>${l}<div class="faint" style="font-size:12px">${esc(k === "security" ? "Revocations, enrollments, EAB Tokens" : k === "decisions" && me().approver ? desc + "; waiting requests" : desc)}</div></td>
+      <td><select onchange="NF.draft.categories['${k}']=this.value">${RHYTHMS.map(([v, n]) => `<option value="${v}" ${f.categories[k] === v ? "selected" : ""}>${n}</option>`).join("")}</select></td></tr>`).join("")}</table>
+    <div class="form-sec-t" style="margin-top:18px">Teams</div>
+    <div class="hint">Only notifications about these Teams' Grants. None selected means all Teams you can see.</div>
+    <div style="display:flex;flex-wrap:wrap;gap:4px 18px;margin-top:6px">${teams.length ? teams.map(t => `<label style="display:flex;gap:6px;align-items:center;color:var(--text);font-weight:400;margin:0"><input type="checkbox" style="width:auto;height:auto" ${f.teams.includes(t) ? "checked" : ""}
+      onchange="const x=NF.draft.teams;this.checked?x.push('${jsq(t)}'):x.splice(x.indexOf('${jsq(t)}'),1)"> ${esc(teamName(t))}</label>`).join("") : '<span class="faint">You see no Teams.</span>'}</div>
+    <div class="form-sec-t" style="margin-top:18px">Time zone</div>
+    <input class="mono" style="max-width:280px" value="${esc(f.timeZone)}" placeholder="${esc(Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/Berlin")}" oninput="NF.draft.timeZone=this.value">
+    <div class="hint">IANA name, e.g. Europe/Berlin. Digests go out at 08:00 in this zone, weekly ones on Monday. Empty uses the server's zone.</div>
+    <div class="hint" style="margin-top:12px">Mails pause after 90 days without signing in and resume when you sign in again.</div>
+    ${errHtml()}<div style="display:flex;gap:8px;margin-top:16px"><button class="primary" ${noMail ? "disabled" : ""} onclick="A.saveSubscription()">${ic("check")}Save</button>
+      <button onclick="NF.draft=draftOf(NF.data);render()">Reset</button></div></div>`;
+}
+const DL = { status: "failed", items: [], next: "", loading: false, error: "", loaded: false, test: null, to: "" };
+function loadDeliveries(more) {
+  if (DL.loading) return; DL.loading = true; DL.error = ""; if (!more) { DL.items = []; DL.next = ""; }
+  api(pageUrl("/notifications/deliveries" + (DL.status ? "?status=" + DL.status : ""), 100, more ? DL.next : ""))
+    .then(d => { DL.items.push(...(d?.items || [])); DL.next = d?.next || ""; }, e => { DL.error = e.message; })
+    .finally(() => { DL.loading = false; DL.loaded = true; render(); });
+}
+function notificationsPage() {
+  if (!DL.loaded && !DL.loading) loadDeliveries();
+  const st = (d) => d.status === "sent" ? status("valid", "Sent") : d.status === "failed" ? status("revoked", "Failed") : status("pending", "Pending");
+  const seg = [["failed", "Failed"], ["pending", "Pending"], ["sent", "Sent"], ["", "All"]].map(([k, l]) => `<button class="${DL.status === k ? "on" : ""}" onclick="DL.status='${k}';loadDeliveries()">${l}</button>`).join("");
+  const test = me().admin ? `<div class="card" style="padding:16px 20px;margin-bottom:16px"><div class="form-sec-t">Test mail</div>
+    <div class="hint">Sends a mail right away and shows the mail server's answer.</div>
+    <div style="display:flex;gap:8px;margin-top:8px;max-width:560px"><input id="tmTo" value="${esc(DL.to)}" placeholder="Your address" oninput="DL.to=this.value;DL.test=null"><button onclick="DL.test=null;A.testMail(DL.to).catch(()=>{})">${ic("mail")}Send test mail</button></div>
+    ${DL.test ? `<div class="msg ok" style="margin-top:8px">${ic("check")}<span>${esc(DL.test.msg)}</span></div>` : ""}</div>` : "";
+  return `<div class="page-head"><div><h1>Notifications</h1><p>Every e-mail and webhook delivery. Failed ones were given up after 24 hours of retries.</p></div></div>${test}
+    <div class="card"><div class="toolbar"><div class="seg">${seg}</div><button class="ghost" style="margin-left:auto" onclick="loadDeliveries()">${ic("refresh")}Refresh</button></div>
+    <table><tr><th>Created</th><th>Channel</th><th>Recipient</th><th>Subject</th><th>Status</th>${me().admin ? "<th></th>" : ""}</tr>
+    ${DL.items.map(d => `<tr><td class="muted" style="white-space:nowrap">${fmt(dt(d.createdAt))}<div class="faint" style="font-size:12px">${timeOnly(dt(d.createdAt))}</div></td>
+      <td>${d.channel === "webhook" ? "Webhook" : "E-mail"}<div class="faint" style="font-size:12px">${esc(catName(d.category))}</div></td><td class="mono" style="font-size:12.5px;word-break:break-all">${esc(d.recipient)}</td>
+      <td>${esc(d.subject)}${d.grantId ? `<div style="font-size:12px">${link("grant", d.grantId, "Grant")}</div>` : ""}</td>
+      <td>${st(d)}<div class="faint" style="font-size:12px">${d.attempts} attempt${d.attempts === 1 ? "" : "s"}${d.sentAt ? ", sent " + timeOnly(dt(d.sentAt)) : ""}</div>${d.lastError && d.status !== "sent" ? `<div style="font-size:12px;color:var(--bad);max-width:280px;word-break:break-word">${esc(d.lastError)}</div>` : ""}</td>
+      ${me().admin ? `<td>${d.status === "failed" ? `<button onclick="A.resend('${jsq(d.id)}')">${ic("refresh")}Resend</button>` : ""}</td>` : ""}</tr>`).join("")}</table>
+    ${DL.items.length || DL.loading ? "" : `<div class="empty">${DL.error ? esc(DL.error) : `No ${DL.status || ""} deliveries.`}</div>`}
+    ${DL.next ? `<div class="toolbar" style="border-top:1px solid var(--border);border-bottom:0"><button style="margin-left:auto" ${DL.loading ? "disabled" : ""} onclick="loadDeliveries(true)">Load older</button></div>` : ""}</div>`;
+}
+
 // ---------- shell ----------
-const ROUTES = { grants: "grants", approvals: "approvals", certs: "certificates", teams: "teams", zones: "zones", profiles: "profiles", audit: "audit", requestGrant: "grants/new", profileEdit: "profiles/new", assignZone: "zones/new" };
+const ROUTES = { grants: "grants", approvals: "approvals", certs: "certificates", teams: "teams", zones: "zones", profiles: "profiles", audit: "audit", notifications: "notifications", myNotifications: "me/notifications", requestGrant: "grants/new", profileEdit: "profiles/new", assignZone: "zones/new" };
 const DRAWER_HOME = { grant: "grants", cert: "certs", machine: "certs", profile: "profiles", team: "teams" };
 function fromHash(initial) {
   const h = decodeURIComponent(location.hash.replace(/^#\/?/, "")), i = h.indexOf("/"), kind = h.slice(0, i), id = h.slice(i + 1);
@@ -1308,8 +1424,8 @@ function fromHash(initial) {
 function toHash() { return "#/" + (drawer ? `${drawer.kind}/${encodeURIComponent(drawer.id)}` : ROUTES[page]); }
 function Console() {
   const pending = S.grants.filter(g => g.status === "pending").length;
-  const nav = [["grants", "Grants", "grants"], ...(me().approver ? [["approvals", "Approvals", "inbox", pending]] : []), ["certs", "Certificates", "cert"]];
-  const gov = [["teams", "Teams", "users"], ["zones", "Zones", "globe"], ["profiles", "Certificate Profiles", "sliders"], ...(canAudit() ? [["audit", "Audit log", "log"]] : [])];
+  const nav = [["grants", "Grants", "grants"], ...(me().approver ? [["approvals", "Approvals", "inbox", pending]] : []), ["certs", "Certificates", "cert"], ["myNotifications", "My notifications", "bell"]];
+  const gov = [["teams", "Teams", "users"], ["zones", "Zones", "globe"], ["profiles", "Certificate Profiles", "sliders"], ...(canAudit() ? [["audit", "Audit log", "log"]] : []), ...(me().admin || me().auditor ? [["notifications", "Notifications", "mail"]] : [])];
   const PARENT = { profileEdit: "profiles", requestGrant: "grants", assignZone: "zones" };
   if (page === "requestGrant" && !rq && me().teams.length) rq = newRq();
   if (page === "assignZone" && !zf && me().approver) zf = { name: "", team: "" };
@@ -1317,8 +1433,8 @@ function Console() {
   if ((page === "profileEdit" && !ed) || (page === "requestGrant" && !(rq && me().teams.includes(rq.team))) || (page === "assignZone" && !zf)) page = PARENT[page];
   if (!PARENT[page] && !nav.concat(gov).some(n => n[0] === page)) page = "grants";
   const navLink = ([k, l, icon, n]) => `<a href="#/${ROUTES[k]}" class="${page === k || PARENT[page] === k ? "on" : ""}" onclick="page='${k}';filter='all';ed=null;rq=null;zf=null;closeAll();return false">${ic(icon)}${l}${n ? `<span class="count">${n}</span>` : ""}</a>`;
-  const title = { grants: "Grants", approvals: "Approvals", certs: "Certificates", teams: "Teams", zones: "Zones", profiles: "Certificate Profiles", profileEdit: "Certificate Profiles", requestGrant: "Grants", assignZone: "Zones", audit: "Audit log" }[page];
-  const body = { grants: () => me().approver ? triagePage() : grantsPage(false), approvals: () => grantsPage(true), certs: certsPage, teams: teamsPage, zones: zonesPage, profiles: profilesPage, profileEdit: editorPage, requestGrant: requestPage, assignZone: assignPage, audit: auditPage }[page]();
+  const title = { grants: "Grants", approvals: "Approvals", certs: "Certificates", teams: "Teams", zones: "Zones", profiles: "Certificate Profiles", profileEdit: "Certificate Profiles", requestGrant: "Grants", assignZone: "Zones", audit: "Audit log", notifications: "Notifications", myNotifications: "My notifications" }[page];
+  const body = { grants: () => me().approver ? triagePage() : grantsPage(false), approvals: () => grantsPage(true), certs: certsPage, teams: teamsPage, zones: zonesPage, profiles: profilesPage, profileEdit: editorPage, requestGrant: requestPage, assignZone: assignPage, audit: auditPage, notifications: notificationsPage, myNotifications: myNotificationsPage }[page]();
   const roles = [me().approver && "IT-Security", me().auditor && "Auditor", me().admin && "Admin"].filter(Boolean);
   const sub = [me().teams.length ? `Team${me().teams.length > 1 ? "s" : ""} ${me().teams.join(", ")}` : "", ...roles].filter(Boolean).join(" · ") || "No Team";
   return `<div class="shell theme-light"><nav class="side"><div class="brand"><span class="logo">${ic("shield", 17)}</span>still-certs</div>

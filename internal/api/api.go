@@ -11,21 +11,26 @@ import (
 	"github.com/hendrikstill/still-certs/internal/audit"
 	"github.com/hendrikstill/still-certs/internal/governance"
 	"github.com/hendrikstill/still-certs/internal/identity"
+	"github.com/hendrikstill/still-certs/internal/notify"
 	"github.com/hendrikstill/still-certs/internal/paging"
 	"github.com/hendrikstill/still-certs/internal/policy"
 )
 
 type API struct {
-	gov   *governance.Service
-	auth  *identity.Authenticator
-	audit *audit.Log
-	mux   *http.ServeMux
+	gov    *governance.Service
+	notify *notify.Notifier
+	auth   *identity.Authenticator
+	audit  *audit.Log
+	mux    *http.ServeMux
 }
 
 type handlerFunc func(r *http.Request, p identity.Principal) (int, any, error)
 
-func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log) *API {
-	a := &API{gov: gov, auth: auth, audit: log, mux: http.NewServeMux()}
+func New(gov *governance.Service, auth *identity.Authenticator, log *audit.Log, n *notify.Notifier) *API {
+	a := &API{gov: gov, notify: n, auth: auth, audit: log, mux: http.NewServeMux()}
+	a.handle("GET /api/v1/notifications/deliveries", a.listDeliveries)
+	a.handle("POST /api/v1/notifications/deliveries/{id}/resend", a.resendDelivery)
+	a.handle("POST /api/v1/notifications/test-mail", a.sendTestMail)
 	a.handle("GET /api/v1/me", a.me)
 	a.handle("GET /api/v1/me/notifications", a.mySubscription)
 	a.handle("PUT /api/v1/me/notifications", a.setMySubscription)
@@ -204,6 +209,45 @@ func (a *API) setTeamAddresses(r *http.Request, p identity.Principal) (int, any,
 	}
 	t, err := a.gov.SetDefaultNotificationAddresses(r.Context(), p, r.PathValue("id"), body.Addresses)
 	return http.StatusOK, t, err
+}
+
+func (a *API) listDeliveries(r *http.Request, p identity.Principal) (int, any, error) {
+	if !p.Admin && !p.Auditor {
+		return 0, nil, &governance.Error{Kind: governance.KindForbidden, Msg: "deliveries are restricted to Admins and Auditors"}
+	}
+	page, err := pageOf(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	ds, err := a.notify.Deliveries(r.Context(), r.URL.Query().Get("status"), page)
+	return http.StatusOK, ds, err
+}
+
+func (a *API) resendDelivery(r *http.Request, p identity.Principal) (int, any, error) {
+	if !p.Admin {
+		return 0, nil, &governance.Error{Kind: governance.KindForbidden, Msg: "only Admins may resend deliveries"}
+	}
+	return http.StatusOK, struct{}{}, a.notify.Resend(r.Context(), "user:"+p.Subject, r.PathValue("id"))
+}
+
+func (a *API) sendTestMail(r *http.Request, p identity.Principal) (int, any, error) {
+	if !p.Admin {
+		return 0, nil, &governance.Error{Kind: governance.KindForbidden, Msg: "only Admins may send test mails"}
+	}
+	var body struct {
+		To string `json:"to"`
+	}
+	if err := decode(r, &body); err != nil {
+		return 0, nil, err
+	}
+	if body.To == "" {
+		body.To = p.Email
+	}
+	err := a.notify.SendTestMail(r.Context(), "user:"+p.Subject, body.To)
+	if errors.Is(err, notify.ErrMailFailed) {
+		return http.StatusBadGateway, errorBody{err.Error()}, nil
+	}
+	return http.StatusOK, map[string]string{"to": body.To}, err
 }
 
 func (a *API) mySubscription(r *http.Request, p identity.Principal) (int, any, error) {

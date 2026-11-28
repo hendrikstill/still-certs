@@ -185,7 +185,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 
 	mux := http.NewServeMux()
 	mux.Handle("/acme/", acme.New(a.gov, a.db, a.clock, base))
-	mux.Handle("/api/", api.New(a.gov, auth, log))
+	mux.Handle("/api/", api.New(a.gov, auth, log, a.notifier))
 	mux.HandleFunc("GET /crl", a.crl)
 	mux.HandleFunc("GET /ca/root.pem", a.rootPEM)
 	mux.HandleFunc("GET /ca/issuing.pem", a.issuingPEM)
