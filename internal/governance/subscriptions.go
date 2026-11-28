@@ -21,7 +21,8 @@ const (
 )
 
 // SubscriptionPause is how long without sign-in until a Personal Subscription stops delivering.
-const SubscriptionPause = 90 * 24 * time.Hour
+// Mails rely on the roles of the last sign-in, so it bounds how long a removed member keeps receiving them.
+const SubscriptionPause = 7 * 24 * time.Hour
 
 var rhythms = []string{RhythmImmediate, RhythmDaily, RhythmWeekly, RhythmOff}
 

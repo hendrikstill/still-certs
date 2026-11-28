@@ -116,7 +116,8 @@ func TestWaitingRequestsEscalateAfterThreeWorkingDays(t *testing.T) {
 	}
 }
 
-func TestPersonalSubscriptionsPauseAfter90DaysWithoutSignIn(t *testing.T) {
+// Roles are only known from the last sign-in, so they are trusted for a week (ADR 0004).
+func TestPersonalSubscriptionsPauseAWeekAfterTheLastSignIn(t *testing.T) {
 	e := newEnv(t)
 	g := e.approvedGrant("shop", "shop.corp", "www.shop.corp")
 	e.subscribe(e.member("shop"), map[string]any{"categories": map[string]string{"security": "immediate"}})
@@ -124,12 +125,19 @@ func TestPersonalSubscriptionsPauseAfter90DaysWithoutSignIn(t *testing.T) {
 		e.call(e.teamAdmin("shop"), "POST", "/api/v1/grants/"+g.ID+"/eab-tokens", nil, http.StatusCreated, nil)
 	}
 
-	e.clock.Advance(91 * day)
+	e.clock.Advance(6 * day)
 	createEAB()
-	e.mailTo("shop-ops@example.corp", "EAB Token created")
-	e.noMailTo("alice-shop@example.corp", "EAB Token created")
+	e.mailTo("alice-shop@example.corp", "EAB Token created")
+
+	e.clock.Advance(2 * day)
+	createEAB()
+	eventually(t, "second mail to shop-ops", func() bool { return e.mailsTo("shop-ops@example.corp", "EAB Token created") == 2 })
+	time.Sleep(50 * time.Millisecond)
+	if n := e.mailsTo("alice-shop@example.corp", "EAB Token created"); n != 1 {
+		t.Errorf("alice got %d mails, want only the one before the pause", n)
+	}
 
 	e.call(e.member("shop"), "GET", "/api/v1/me/notifications", nil, http.StatusOK, nil) // signing in resumes it
 	createEAB()
-	e.mailTo("alice-shop@example.corp", "EAB Token created")
+	eventually(t, "mail to alice after sign-in", func() bool { return e.mailsTo("alice-shop@example.corp", "EAB Token created") == 2 })
 }

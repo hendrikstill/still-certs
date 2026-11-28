@@ -1378,7 +1378,7 @@ function myNotificationsPage() {
     <div class="form-sec-t" style="margin-top:18px">Time zone</div>
     <input class="mono" style="max-width:280px" value="${esc(f.timeZone)}" placeholder="${esc(Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/Berlin")}" oninput="NF.draft.timeZone=this.value">
     <div class="hint">IANA name, e.g. Europe/Berlin. Digests go out at 08:00 in this zone, weekly ones on Monday. Empty uses the server's zone.</div>
-    <div class="hint" style="margin-top:12px">Mails pause after 90 days without signing in and resume when you sign in again.</div>
+    <div class="hint" style="margin-top:12px">Mails pause 7 days after your last sign-in and resume when you sign in again, so leaving a Team or IT-Security stops them soon.</div>
     ${errHtml()}<div style="display:flex;gap:8px;margin-top:16px"><button class="primary" ${noMail ? "disabled" : ""} onclick="A.saveSubscription()">${ic("check")}Save</button>
       <button onclick="NF.draft=draftOf(NF.data);render()">Reset</button></div></div>`;
 }

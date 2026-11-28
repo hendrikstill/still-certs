@@ -4,6 +4,7 @@ A Team exists only once an Approver or Admin registers it in still-certs and map
 
 ## Consequences
 
+- Personal Subscriptions are the one exception: mails go out while the user is offline, so each sign-in records the user's Teams and roles. They are trusted for 7 days only, after which the subscription pauses until the next sign-in. A member removed from a group can therefore keep receiving mail for up to a week.
 - Teams are archived, never deleted, so history and audit stay resolvable.
 - A wrong group value shows up as a Team with no "members seen".
 - Entra ID must be configured to emit only groups assigned to the application. Sign-in is refused on a group overage claim rather than calling Microsoft Graph.
