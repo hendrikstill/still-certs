@@ -60,6 +60,18 @@ certbot certonly --nginx \
 
 ### lego
 
+lego v5:
+
+```sh
+lego run --server https://certs.example.corp/acme/directory \
+  --eab --eab.kid eab_XXXXXXXX --eab.hmac YYYYYYYY \
+  --email team-shop@example.corp --accept-tos \
+  --key-type EC256 --http --http.webroot /var/www/html \
+  -d shop.example.corp -d www.shop.example.corp
+```
+
+lego v4 takes the options before the command and names the EAB flags `--kid` and `--hmac`:
+
 ```sh
 lego --server https://certs.example.corp/acme/directory \
   --eab --kid eab_XXXXXXXX --hmac YYYYYYYY \

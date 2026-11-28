@@ -986,11 +986,11 @@ const MODALS = {
     <div class="drawer-foot"><button onclick="closeModal()">Cancel</button><button ${redBtn} onclick="A.archiveTeam('${jsq(id)}')">Archive Team</button></div>`; },
   eab: ({ id, tok }) => {
     // The HMAC key is never written into the examples, so copying or screen-sharing them doesn't leak it.
-    const g = grant(id), dir = location.origin + "/acme/directory", kid = tok.keyId, hmac = tok.hmacKey, email = g.addrs[0]?.address || "ops@example.corp";
+    const g = grant(id), dir = CFG.acmeDirectory || location.origin + "/acme/directory", kid = tok.keyId, hmac = tok.hmacKey, email = g.addrs[0]?.address || "ops@example.corp";
     const q = (n) => n.startsWith("*") ? `'${n}'` : n, slug = (g.names[0] || g.id).replace(/^\*\./, "wildcard-").replace(/[^a-z0-9-]/g, "-");
     const snippets = {
       certbot: `# paste the HMAC key when prompted; it stays out of your shell history\nread -rs EAB_HMAC_KEY\ncertbot certonly --server ${dir} \\\n  --eab-kid ${kid} --eab-hmac-key "$EAB_HMAC_KEY" \\\n  --email ${email} --agree-tos --no-eff-email \\\n  --standalone ${g.names.map(n => "-d " + q(n)).join(" ")}`,
-      lego: `# paste the HMAC key when prompted; it stays out of your shell history\nread -rs EAB_HMAC_KEY\nlego --server ${dir} \\\n  --eab --kid ${kid} --hmac "$EAB_HMAC_KEY" \\\n  --email ${email} --accept-tos \\\n  ${g.names.map(n => "-d " + q(n)).join(" ")} --http run`,
+      lego: `# paste the HMAC key when prompted; it stays out of your shell history\nread -rs EAB_HMAC_KEY\n# lego v5; for v4 put "run" last and use --kid/--hmac\nlego run --server ${dir} \\\n  --eab --eab.kid ${kid} --eab.hmac "$EAB_HMAC_KEY" \\\n  --email ${email} --accept-tos \\\n  ${g.names.map(n => "-d " + q(n)).join(" ")} --http`,
       "cert-manager": `# store the HMAC key first; paste it when prompted, then press Ctrl-D\n# kubectl -n cert-manager create secret generic still-certs-eab-${slug} --from-file=hmac=/dev/stdin\napiVersion: cert-manager.io/v1\nkind: ClusterIssuer\nmetadata:\n  name: still-certs-${slug}\nspec:\n  acme:\n    server: ${dir}\n    email: ${email}\n    privateKeySecretRef:\n      name: still-certs-${slug}-account\n    externalAccountBinding:\n      keyID: ${kid}\n      keySecretRef:\n        name: still-certs-eab-${slug}\n        key: hmac\n    solvers:\n      - http01:\n          ingress: {}`,
     };
     return head("Enroll a machine", `<div class="muted" style="font-size:13px">One-time credentials for ${esc(g.names.join(", "))}</div>`) + `<div class="drawer-body">

@@ -76,7 +76,7 @@ Then:
 
 ## 5. Enroll with a real ACME client
 
-lego needs no installation; `go run` fetches it:
+lego needs no installation; `go run` fetches it. This uses lego v4; with lego v5 (`lego --version`), see the v5 syntax in the [ACME client guide](acme.md#lego).
 
 ```sh
 LEGO_CA_CERTIFICATES=deploy/local/data/devtls.pem \
@@ -91,6 +91,8 @@ go run github.com/go-acme/lego/v4/cmd/lego@latest \
 - `LEGO_CA_CERTIFICATES` makes lego trust the `devtls` certificate.
 - `--http` is only there because lego insists on a challenge solver. still-certs never sends a challenge: the Grant already authorizes the names, so lego logs "authorization already valid".
 - An EAB Token is single use. Run lego again with `renew` instead of `run` and without `--eab`, or create a new token for a new Machine.
+
+The console's **Enroll a machine** dialog shows the same command for your Grant, using `externalURL`.
 
 The Machine appears on the Grant, and the Certificate under Certificates. Inspect it:
 

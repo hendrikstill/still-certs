@@ -17,15 +17,18 @@ var static embed.FS
 type Config struct {
 	Issuer   string
 	ClientID string
+	// ACMEDirectory is the directory URL ACME clients must use, derived from externalURL.
+	ACMEDirectory string
 	// Tickets returns the ticket system in effect, which an Admin may change at any time.
 	Tickets func() policy.TicketSystem
 }
 
 // browserConfig is exposed to the browser at /ui/config.json.
 type browserConfig struct {
-	Issuer   string              `json:"issuer"`
-	ClientID string              `json:"clientId"`
-	Tickets  policy.TicketSystem `json:"tickets"`
+	Issuer        string              `json:"issuer"`
+	ClientID      string              `json:"clientId"`
+	ACMEDirectory string              `json:"acmeDirectory"`
+	Tickets       policy.TicketSystem `json:"tickets"`
 }
 
 func New(cfg Config) http.Handler {
@@ -39,7 +42,7 @@ func New(cfg Config) http.Handler {
 	mux.HandleFunc("GET /ui/config.json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		json.NewEncoder(w).Encode(browserConfig{Issuer: cfg.Issuer, ClientID: cfg.ClientID, Tickets: cfg.Tickets()})
+		json.NewEncoder(w).Encode(browserConfig{Issuer: cfg.Issuer, ClientID: cfg.ClientID, ACMEDirectory: cfg.ACMEDirectory, Tickets: cfg.Tickets()})
 	})
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
