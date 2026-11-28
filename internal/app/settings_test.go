@@ -282,8 +282,8 @@ func TestSettingsExportAsYAMLWithoutSecrets(t *testing.T) {
 			t.Errorf("export lacks %q:\n%s", want, out.YAML)
 		}
 	}
-	if strings.Contains(out.YAML, "hunter2") || strings.Contains(out.YAML, "triage") {
-		t.Errorf("export contains a secret or a default:\n%s", out.YAML)
+	if strings.Contains(out.YAML, "hunter2") {
+		t.Errorf("export contains a secret:\n%s", out.YAML)
 	}
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	os.WriteFile(path, []byte(out.YAML+"keyEncryptionKey: "+base64.StdEncoding.EncodeToString(make([]byte, 32))+"\n"), 0o600)
@@ -291,6 +291,27 @@ func TestSettingsExportAsYAMLWithoutSecrets(t *testing.T) {
 	if n := cfg.Notifications; err != nil || n.TimeZone != "Europe/Berlin" || n.SMTP.Host != "mail.example.corp" || n.SMTP.Port != 25 {
 		t.Errorf("exported YAML does not load as a config file: %v %+v", err, n)
 	}
+	// Every setting is exported, so the console can change none once the file is in use.
+	if want := []string{"notifications.smtp", "notifications.itSecurityMailbox", "notifications.timeZone", "notifications.webhooks", "tickets", "triage"}; !slices.Equal(cfg.FileSettings, want) {
+		t.Errorf("settings in the exported file %v, want %v", cfg.FileSettings, want)
+	}
+}
+
+func TestASettingPresentButEmptyInTheConfigFileIsLocked(t *testing.T) {
+	e := newEnv(t)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	os.WriteFile(path, []byte("notifications:\n  webhooks: []\nkeyEncryptionKey: "+base64.StdEncoding.EncodeToString(make([]byte, 32))+"\n"), 0o600)
+	file, err := app.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.cfg.FileSettings = file.FileSettings
+	e.restart()
+	if s := e.settings().Settings["webhooks"]; !s.Locked || s.Source != "file" {
+		t.Errorf("webhooks %+v, want locked from the file", s)
+	}
+	hook := map[string]any{"name": "siem", "url": "https://siem.example.corp/in", "secret": "s", "categories": []string{"security"}}
+	e.call(e.admin(), "PATCH", "/api/v1/settings", map[string]any{"webhooks": []any{hook}}, http.StatusConflict, nil)
 }
 
 func TestSettingTheDefaultValueInTheConsoleIsKeptAndResetIsAudited(t *testing.T) {

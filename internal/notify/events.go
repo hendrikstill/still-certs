@@ -129,7 +129,7 @@ func (n *Notifier) route(ctx context.Context, tx store.DBTX, ev audit.Event) ([]
 	if ev.Action == "grant.approved" && g.ExpiresAt != nil {
 		m.Fields = append(m.Fields, [2]string{"Valid until", g.ExpiresAt.Format("2 Jan 2006")})
 	}
-	toMailbox, forMailbox := n.mailboxMessage(m, d)
+	mailbox, forMailbox := n.mailboxMessage(m, d)
 	m, forMailbox = n.aboutGrant(m, g), n.aboutGrant(forMailbox, g)
 	var out []delivery
 	if !m.Approvers {
@@ -142,7 +142,7 @@ func (n *Notifier) route(ctx context.Context, tx store.DBTX, ev audit.Event) ([]
 		return nil, err
 	}
 	out = append(out, hooks...)
-	if mailbox := n.live().ITSecurityMailbox; toMailbox && !mailedTo(out, mailbox) {
+	if mailbox != "" && !mailedTo(out, mailbox) {
 		mail, err := render(mailbox, forMailbox, "You receive this as the IT-Security mailbox.")
 		if err != nil {
 			return nil, err
@@ -163,22 +163,23 @@ func (n *Notifier) aboutGrant(m message, g grantInfo) message {
 	return m
 }
 
-// mailboxMessage decides whether the IT-Security mailbox gets m: waiting and escalated requests, and of
-// warnings only the 7-day Grant expiry ones.
-func (n *Notifier) mailboxMessage(m message, d eventDetails) (bool, message) {
-	if l := n.live(); l.ITSecurityMailbox == "" || l.Mailer == nil {
-		return false, m
+// mailboxMessage returns the IT-Security mailbox's address if it gets m ("" otherwise): waiting and
+// escalated requests, and of warnings only the 7-day Grant expiry ones.
+func (n *Notifier) mailboxMessage(m message, d eventDetails) (string, message) {
+	l := n.live()
+	if l.ITSecurityMailbox == "" || l.Mailer == nil {
+		return "", m
 	}
 	if m.Approvers {
-		return true, m
+		return l.ITSecurityMailbox, m
 	}
 	for _, w := range d.Warnings {
 		if w.Kind == warnGrantExpiry && w.Days == 7 {
-			return true, message{Category: Warnings, Subject: w.title(), Intro: "A Grant expires in a week; its Team may need a new one.",
+			return l.ITSecurityMailbox, message{Category: Warnings, Subject: w.title(), Intro: "A Grant expires in a week; its Team may need a new one.",
 				Fields: [][2]string{{w.title(), w.detail()}}}
 		}
 	}
-	return false, m
+	return "", m
 }
 
 func mailedTo(ds []delivery, addr string) bool {

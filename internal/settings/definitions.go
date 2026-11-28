@@ -170,7 +170,7 @@ const (
 var smtpSetting = setting{
 	key:          "smtp",
 	notification: true,
-	inFile:       func(v Values) bool { return v.SMTP.Host != "" },
+	inFile:       func(v Values) bool { return v.SMTP != notify.SMTPConfig{} },
 	take:         func(dst *Values, src Values) { dst.SMTP = src.SMTP },
 	view: func(v Values) any {
 		c := v.SMTP

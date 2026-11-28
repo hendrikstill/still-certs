@@ -68,7 +68,8 @@ type digestSection struct {
 
 // sendDigests queues the Digests that are due. A user's first Digest of a rhythm only starts the clock.
 func (n *Notifier) sendDigests(ctx context.Context, tx *sql.Tx, now time.Time) error {
-	if n.live().Mailer == nil {
+	live := n.live()
+	if live.Mailer == nil {
 		return nil
 	}
 	subs, err := governance.Subscribers(ctx, tx, now)
@@ -76,7 +77,7 @@ func (n *Notifier) sendDigests(ctx context.Context, tx *sql.Tx, now time.Time) e
 		return err
 	}
 	for _, s := range subs {
-		loc := n.live().TimeZone
+		loc := live.TimeZone
 		if s.TimeZone != "" {
 			if l, err := time.LoadLocation(s.TimeZone); err == nil {
 				loc = l

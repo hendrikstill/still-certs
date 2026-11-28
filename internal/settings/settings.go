@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,6 +58,8 @@ type Service struct {
 	sealer   *seal.Sealer
 	file     Values
 	readOnly bool
+	// fromFile holds the settings present in the file; the console cannot change them.
+	fromFile map[string]bool
 
 	// mu serialises console changes; console holds each console-set setting in its own Values.
 	mu      sync.Mutex
@@ -64,15 +67,55 @@ type Service struct {
 	cur     atomic.Pointer[snapshot]
 }
 
-// New validates the file's settings and loads those set in the console. With readOnly, the
-// console cannot change any setting.
-func New(ctx context.Context, db *sql.DB, log *audit.Log, c clock.Clock, sealer *seal.Sealer, file Values, readOnly bool) (*Service, error) {
-	s := &Service{db: db, audit: log, clock: c, sealer: sealer, file: file, readOnly: readOnly, console: map[string]Values{}}
+// File holds the settings from the config file.
+type File struct {
+	Values Values
+	// Present lists the config paths of settings present in the file, even when empty.
+	Present []string
+	// ReadOnly locks every setting in the console.
+	ReadOnly bool
+}
+
+// PresentIn returns the config paths of the settings present in a parsed config file.
+func PresentIn(doc *yaml.Node) []string {
+	var out []string
 	for _, st := range all {
-		if !st.inFile(file) {
+		n := doc
+		if n.Kind == yaml.DocumentNode && len(n.Content) > 0 {
+			n = n.Content[0]
+		}
+		for _, part := range strings.Split(st.configPath(), ".") {
+			n = mapValue(n, part)
+		}
+		if n != nil {
+			out = append(out, st.configPath())
+		}
+	}
+	return out
+}
+
+func mapValue(n *yaml.Node, key string) *yaml.Node {
+	if n == nil || n.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if n.Content[i].Value == key {
+			return n.Content[i+1]
+		}
+	}
+	return nil
+}
+
+// New validates the file's settings and loads those set in the console.
+func New(ctx context.Context, db *sql.DB, log *audit.Log, c clock.Clock, sealer *seal.Sealer, file File) (*Service, error) {
+	s := &Service{db: db, audit: log, clock: c, sealer: sealer, file: file.Values, readOnly: file.ReadOnly, fromFile: map[string]bool{}, console: map[string]Values{}}
+	for _, st := range all {
+		inFile := st.inFile(file.Values)
+		s.fromFile[st.key] = inFile || slices.Contains(file.Present, st.configPath())
+		if !inFile {
 			continue
 		}
-		v, err := st.validate(file)
+		v, err := st.validate(file.Values)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", st.configPath(), err)
 		}
@@ -125,7 +168,7 @@ func (s *Service) effective(console map[string]Values) (*snapshot, error) {
 	for _, st := range all {
 		v, ok := console[st.key]
 		switch {
-		case st.inFile(s.file):
+		case s.fromFile[st.key]:
 			st.take(&snap.values, s.file)
 			snap.sources[st.key] = SourceFile
 		case ok:
@@ -195,7 +238,7 @@ func (s *Service) View(p identity.Principal) (View, error) {
 func (s *Service) view(c *snapshot) View {
 	v := View{ReadOnly: s.readOnly, Settings: map[string]Setting{}}
 	for _, st := range all {
-		v.Settings[st.key] = Setting{Source: c.sources[st.key], Locked: s.readOnly || st.inFile(s.file), Value: st.view(c.values)}
+		v.Settings[st.key] = Setting{Source: c.sources[st.key], Locked: s.readOnly || s.fromFile[st.key], Value: st.view(c.values)}
 	}
 	return v
 }
@@ -231,7 +274,7 @@ func (s *Service) Update(ctx context.Context, p identity.Principal, patch map[st
 		switch {
 		case !ok:
 			return View{}, invalid("unknown setting %q", k)
-		case st.inFile(s.file):
+		case s.fromFile[st.key]:
 			return View{}, &governance.Error{Kind: governance.KindConflict, Msg: fmt.Sprintf("%s is set in the config file", k)}
 		case bytes.Equal(bytes.TrimSpace(raw), []byte("null")):
 			delete(console, k)
@@ -301,7 +344,7 @@ func (s *Service) store(ctx context.Context, p identity.Principal, console map[s
 	return tx.Commit()
 }
 
-// Export returns the settings that differ from their defaults as config-file YAML, without secrets.
+// Export returns every setting's effective value as config-file YAML, without secrets.
 func (s *Service) Export(p identity.Principal) (string, error) {
 	if err := canRead(p); err != nil {
 		return "", err
@@ -310,24 +353,15 @@ func (s *Service) Export(p identity.Principal) (string, error) {
 	doc := map[string]any{}
 	notifications := map[string]any{}
 	for _, st := range all {
-		if c.sources[st.key] == SourceDefault {
-			continue
-		}
 		parent := doc
 		if st.notification {
 			parent = notifications
 		}
 		parent[st.key] = st.export(c.values)
 	}
-	if len(notifications) > 0 {
-		doc["notifications"] = notifications
-	}
+	doc["notifications"] = notifications
 	var buf bytes.Buffer
-	buf.WriteString("# Settings exported from the still-certs console. Secrets are not exported:\n# add notifications.smtp.password and each webhook's secret before use.\n")
-	if len(doc) == 0 {
-		buf.WriteString("# All settings have their defaults.\n")
-		return buf.String(), nil
-	}
+	buf.WriteString("# Settings exported from the still-certs console. Every setting is included, so the console\n# can change none of them once this file is in use. Secrets are not exported: add\n# notifications.smtp.password and each webhook's secret before use.\n")
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
 	if err := enc.Encode(doc); err != nil {

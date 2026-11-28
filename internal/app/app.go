@@ -47,6 +47,9 @@ type Config struct {
 	// Notifications configures e-mail delivery of domain events.
 	Notifications NotificationConfig `yaml:"notifications"`
 	Console       ConsoleConfig      `yaml:"console"`
+	// FileSettings lists the console settings present in the config file, by path (e.g.
+	// "notifications.webhooks"), even with an empty value. LoadConfig fills it; they are locked.
+	FileSettings []string `yaml:"-"`
 }
 
 // ConsoleConfig controls what the web console may change. Settings with a value in this file
@@ -108,7 +111,12 @@ func LoadConfig(path string) (Config, error) {
 	if err := yaml.Unmarshal(b, &raw); err != nil {
 		return Config{}, fmt.Errorf("parse config: %w", err)
 	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(b, &doc); err != nil {
+		return Config{}, fmt.Errorf("parse config: %w", err)
+	}
 	cfg := raw.Config
+	cfg.FileSettings = settings.PresentIn(&doc)
 	kek := raw.KeyEncryptionKey
 	if env := os.Getenv("STILL_CERTS_KEK"); env != "" {
 		kek = env
@@ -164,8 +172,10 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("certificate authority: %w", err)
 	}
 	log := audit.New(a.db, a.clock)
-	set, err := settings.New(ctx, a.db, log, a.clock, sealer, settings.Values{SMTP: cfg.Notifications.SMTP, ITSecurityMailbox: cfg.Notifications.ITSecurityMailbox,
-		TimeZone: cfg.Notifications.TimeZone, Webhooks: cfg.Notifications.Webhooks, Tickets: cfg.Tickets, Triage: cfg.Triage}, cfg.Console.SettingsReadOnly)
+	set, err := settings.New(ctx, a.db, log, a.clock, sealer, settings.File{
+		Values: settings.Values{SMTP: cfg.Notifications.SMTP, ITSecurityMailbox: cfg.Notifications.ITSecurityMailbox,
+			TimeZone: cfg.Notifications.TimeZone, Webhooks: cfg.Notifications.Webhooks, Tickets: cfg.Tickets, Triage: cfg.Triage},
+		Present: cfg.FileSettings, ReadOnly: cfg.Console.SettingsReadOnly})
 	if err != nil {
 		a.db.Close()
 		return nil, fmt.Errorf("settings: %w", err)
