@@ -47,6 +47,7 @@
   .theme-light nav.side a.on { box-shadow: inset 2px 0 0 var(--accent); }
   nav.side a .count { margin-left: auto; font-size: 11px; font-weight: 600; background: var(--warn); color: #fff; border-radius: 99px; padding: 0 7px; line-height: 18px; }
   .side-foot { margin-top: auto; padding: 12px 10px 0; border-top: 1px solid var(--border); font-size: 12px; color: var(--nav-muted); }
+  .side-foot .version { margin-top: 6px; font-family: var(--mono, ui-monospace, monospace); font-size: 11px; }
   .side-foot .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); margin-right: 6px; }
 
   header.top { height: 56px; display: flex; align-items: center; gap: 16px; padding: 0 28px; background: var(--surface); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
@@ -1590,7 +1591,7 @@ function Console() {
   const sub = [me().teams.length ? `Team${me().teams.length > 1 ? "s" : ""} ${me().teams.join(", ")}` : "", ...roles].filter(Boolean).join(" · ") || "No Team";
   return `<div class="shell theme-light"><nav class="side"><div class="brand"><span class="logo">${ic("shield", 17)}</span>still-certs</div>
       <div class="nav-label">Certificates</div>${nav.map(navLink).join("")}<div class="nav-label">Governance</div>${gov.map(navLink).join("")}
-      <div class="side-foot">${CA.issuing ? `<span class="dot"></span>Issuing CA expires ${fmt(CA.issuing.na)}<br>` : ""}<a href="/ca/root.pem" download>Root CA</a> · <a href="/ca/issuing.pem" download>Issuing CA</a> · <a href="/crl" download>CRL</a></div></nav>
+      <div class="side-foot">${CA.issuing ? `<span class="dot"></span>Issuing CA expires ${fmt(CA.issuing.na)}<br>` : ""}<a href="/ca/root.pem" download>Root CA</a> · <a href="/ca/issuing.pem" download>Issuing CA</a> · <a href="/crl" download>CRL</a>${CFG.version ? `<div class="version" title="still-certs version">${esc(CFG.version)}</div>` : ""}</div></nav>
     <div><header class="top"><div class="crumbs">still-certs / <b>${title}</b></div>
       <div class="search">${ic("search")}<input placeholder="Search names, serials, Grants" value="${esc(q)}" oninput="q=this.value;render();const i=document.querySelector('.search input');i.focus();i.setSelectionRange(q.length,q.length)"></div>
       <div class="user"><div class="avatar">${esc(me().sub.slice(0, 2).toUpperCase())}</div><div class="who"><div><b style="font-weight:600">${esc(me().sub)}</b></div><div class="faint">${esc(sub)}</div></div>
@@ -1659,7 +1660,7 @@ function signInScreen(message, info) {
     ${message ? `<div class="msg ${info ? "info" : "err"}" style="margin:0 0 16px">${ic(info ? "check" : "alert")}<span>${esc(message)}</span></div>` : ""}
     <button class="primary" onclick="signIn()" ${CFG.issuer ? "" : "disabled"}>Sign in</button>
     ${CFG.issuer ? `<div class="hint" style="margin-top:12px;text-align:center">Identity provider: ${esc(CFG.issuer)}</div>` : ""}</div>
-    <div class="signin-foot"><a href="/ca/root.pem" download>Root CA</a> · <a href="/ca/issuing.pem" download>Issuing CA</a> · <a href="/crl" download>CRL</a></div></div></div>`;
+    <div class="signin-foot"><a href="/ca/root.pem" download>Root CA</a> · <a href="/ca/issuing.pem" download>Issuing CA</a> · <a href="/crl" download>CRL</a>${CFG.version ? ` · ${esc(CFG.version)}` : ""}</div></div></div>`;
 }
 function messageScreen(message) {
   document.getElementById("app").innerHTML = `<div class="signin"><div class="card signin-card"><div class="brand"><span class="logo">${ic("shield", 17)}</span>still-certs</div>

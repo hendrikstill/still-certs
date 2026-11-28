@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hendrikstill/still-certs/internal/app"
+	"github.com/hendrikstill/still-certs/internal/version"
 
 	// Time zones for Digests must work in minimal containers without /usr/share/zoneinfo.
 	_ "time/tzdata"
@@ -23,6 +24,7 @@ const usage = `usage: still-certs <command> [flags]
 
 commands:
   serve -config <file>   run the REST API and ACME server
+  version                print the version
 `
 
 func main() {
@@ -34,6 +36,8 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = serve(os.Args[2:])
+	case "version":
+		fmt.Println(version.String())
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -49,6 +53,7 @@ func serve(args []string) error {
 	configPath := fs.String("config", "/etc/still-certs/config.yaml", "path to the config file")
 	fs.Parse(args)
 
+	slog.Info("still-certs starting", "version", version.String())
 	cfg, err := app.LoadConfig(*configPath)
 	if err != nil {
 		return err
@@ -69,7 +74,7 @@ func serve(args []string) error {
 		defer cancel()
 		srv.Shutdown(shutdown)
 	}()
-	slog.Info("still-certs listening", "addr", cfg.Listen, "externalURL", cfg.ExternalURL)
+	slog.Info("still-certs listening", "version", version.String(), "addr", cfg.Listen, "externalURL", cfg.ExternalURL)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

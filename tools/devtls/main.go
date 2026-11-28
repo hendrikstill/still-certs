@@ -24,7 +24,7 @@ import (
 )
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:8443", "HTTPS listen address")
+	addr := flag.String("addr", "127.0.0.1:9443", "HTTPS listen address")
 	upstream := flag.String("upstream", "http://127.0.0.1:8080", "still-certs listen URL")
 	certOut := flag.String("cert-out", "deploy/local/data/devtls.pem", "where to write the certificate clients must trust")
 	flag.Parse()

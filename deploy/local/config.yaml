@@ -1,7 +1,7 @@
 # Local development configuration. NOT for production: fixed key, development OIDC issuer.
 # Run from the repository root; see docs/local-setup.md.
 listen: "127.0.0.1:8080"                 # plain HTTP, as behind a proxy in production
-externalURL: "https://127.0.0.1:8443"    # tools/devtls; ACME clients require HTTPS
+externalURL: "https://127.0.0.1:9443"    # tools/devtls; ACME clients require HTTPS
 databasePath: "deploy/local/data/still-certs.db"
 # Fixed development key encryption key. Never reuse it.
 keyEncryptionKey: "ZGV2LW9ubHktZGV2LW9ubHktZGV2LW9ubHktZGV2LW8="

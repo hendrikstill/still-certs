@@ -14,9 +14,10 @@ func TestUIIsServedWithItsSignInConfig(t *testing.T) {
 	var cfg struct {
 		Issuer   string `json:"issuer"`
 		ClientID string `json:"clientId"`
+		Version  string `json:"version"`
 	}
 	e.call("", "GET", "/ui/config.json", nil, http.StatusOK, &cfg)
-	if cfg.Issuer != e.oidc.srv.URL || cfg.ClientID != clientID {
+	if cfg.Issuer != e.oidc.srv.URL || cfg.ClientID != clientID || cfg.Version == "" {
 		t.Errorf("ui config %+v", cfg)
 	}
 }

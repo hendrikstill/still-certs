@@ -30,6 +30,7 @@ import (
 	"github.com/hendrikstill/still-certs/internal/settings"
 	"github.com/hendrikstill/still-certs/internal/store"
 	"github.com/hendrikstill/still-certs/internal/ui"
+	"github.com/hendrikstill/still-certs/internal/version"
 )
 
 type Config struct {
@@ -204,7 +205,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	mux.HandleFunc("GET /crl", a.crl)
 	mux.HandleFunc("GET /ca/root.pem", a.rootPEM)
 	mux.HandleFunc("GET /ca/issuing.pem", a.issuingPEM)
-	mux.Handle("/", ui.New(ui.Config{Issuer: cfg.OIDC.Issuer, ClientID: cfg.OIDC.ClientID, ACMEDirectory: base + "/acme/directory", Tickets: set.Tickets}))
+	mux.Handle("/", ui.New(ui.Config{Issuer: cfg.OIDC.Issuer, ClientID: cfg.OIDC.ClientID, ACMEDirectory: base + "/acme/directory", Version: version.String(), Tickets: set.Tickets}))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
 	a.handler = mux
 	return a, nil

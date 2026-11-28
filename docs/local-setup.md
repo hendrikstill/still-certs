@@ -10,7 +10,7 @@ You need Go 1.26. Run every command from the repository root.
 |---|---|---|
 | `tools/devoidc` | http://127.0.0.1:5556 | Development OIDC issuer. Instead of passwords it shows a list of example users. |
 | `still-certs` | http://127.0.0.1:8080 | The server, configured by [`deploy/local/config.yaml`](../deploy/local/config.yaml). Data lives in `deploy/local/data/`, which git ignores. |
-| `tools/devtls` | https://127.0.0.1:8443 | HTTPS front-end with a fresh self-signed certificate. ACME clients refuse plain-HTTP directories, so `externalURL` points here. |
+| `tools/devtls` | https://127.0.0.1:9443 | HTTPS front-end with a fresh self-signed certificate. ACME clients refuse plain-HTTP directories, so `externalURL` points here. |
 
 ## 1. Start the three processes
 
@@ -44,7 +44,7 @@ Open http://127.0.0.1:8080 and pick a user. The groups map to roles through `dep
 
 To switch users, sign out and pick another one. A private browser window keeps a second user signed in at the same time, because the console keeps its token in `sessionStorage`.
 
-The console also works on https://127.0.0.1:8443 once you accept the browser's certificate warning.
+The console also works on https://127.0.0.1:9443 once you accept the browser's certificate warning.
 
 ## 3. Fill in example data (optional)
 
@@ -82,7 +82,7 @@ lego needs no installation; `go run` fetches it. This uses lego v4; with lego v5
 LEGO_CA_CERTIFICATES=deploy/local/data/devtls.pem \
 go run github.com/go-acme/lego/v4/cmd/lego@latest \
   --path /tmp/lego --accept-tos --email ops@example.corp \
-  --server https://127.0.0.1:8443/acme/directory \
+  --server https://127.0.0.1:9443/acme/directory \
   --eab --kid eab_… --hmac … \
   --key-type ec256 --domains www.shop.example.corp \
   --http --http.port 127.0.0.1:5002 run
@@ -136,5 +136,7 @@ rm -rf deploy/local/data
 The next start generates a new CA. Restart `devtls` too, since it writes its certificate into the same directory.
 
 ## Different ports
+
+If a tool exits with "address already in use", or a client sees a certificate that isn't `still-certs devtls`, another program already holds the port. Check with `ss -ltnp`.
 
 All three tools take flags: `devoidc -addr`, `devtls -addr -upstream -cert-out` and `devseed -url -oidc -cacert`. If you change a port, also change `listen`, `externalURL` and `oidc.issuer` in the config.

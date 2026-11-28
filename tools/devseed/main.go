@@ -25,7 +25,7 @@ import (
 )
 
 var (
-	base   = flag.String("url", "https://127.0.0.1:8443", "still-certs externalURL")
+	base   = flag.String("url", "https://127.0.0.1:9443", "still-certs externalURL")
 	issuer = flag.String("oidc", "http://127.0.0.1:5556", "devoidc URL")
 	caCert = flag.String("cacert", "deploy/local/data/devtls.pem", "extra certificate to trust (written by devtls); ignored if missing")
 )

@@ -39,6 +39,8 @@ All state lives in one SQLite database, which runs on a single node. Secrets in 
 go build -o still-certs ./cmd/still-certs
 ```
 
+To stamp a release version, add `-ldflags "-X github.com/hendrikstill/still-certs/internal/version.Version=v1.2.3"`. Without it, the version is the git commit the binary was built from, with `-dirty` for uncommitted changes, or `dev` under `go run`. `still-certs version` prints it, the server logs it at startup, and the console shows it at the bottom of the sidebar.
+
 ## Run
 
 ```sh

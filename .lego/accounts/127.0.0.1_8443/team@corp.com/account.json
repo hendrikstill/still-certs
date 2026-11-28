@@ -1,0 +1,7 @@
+{
+	"id": "team@corp.com",
+	"email": "team@corp.com",
+	"keyType": "EC256",
+	"server": "https://127.0.0.1:8443/acme/directory",
+	"registration": null
+}
