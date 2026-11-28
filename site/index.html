@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>still-certs: an internal CA in one binary</title>
+<meta name="description" content="still-certs is an internal certificate authority for corporate TLS. Teams request a Grant once, IT-Security approves it, and machines get and renew certificates over standard ACME.">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M16 7l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9v-6z' fill='none' stroke='white' stroke-width='2'/%3E%3Cpath d='M12.5 16l2.5 2.5 4.5-4.5' fill='none' stroke='white' stroke-width='2'/%3E%3C/svg%3E">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#">
+      <span class="logo"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg></span>
+      still-certs
+    </a>
+    <nav>
+      <a href="#how">How it works</a>
+      <a href="#features">Features</a>
+      <a href="#quickstart">Quick start</a>
+      <a href="https://github.com/hendrikstill/still-certs">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<section class="hero">
+  <div class="wrap">
+    <h1>Internal TLS certificates,<br>approved once, renewed forever.</h1>
+    <p class="lead">still-certs is an internal certificate authority shipped as one Go binary. Teams ask for the names they need, IT-Security approves them once, and machines get and renew certificates on their own over standard ACME.</p>
+    <div class="cta">
+      <a class="btn primary" href="#quickstart">Try it locally</a>
+      <a class="btn" href="https://github.com/hendrikstill/still-certs">View on GitHub</a>
+    </div>
+    <a class="zoom" href="screenshots/grants.png"><img class="shot" src="screenshots/grants.png" alt="The Grants page of the still-certs console, showing a Team's pending and approved Grants" width="1440" height="900"></a>
+  </div>
+</section>
+
+<section id="how" class="alt">
+  <div class="wrap">
+    <div class="kicker">How it works</div>
+    <h2>One approval, then no humans in the loop</h2>
+    <p class="intro">An approved Grant is the proof that a Team may use a set of names. Machines don't solve DNS or HTTP challenges. They present one-time ACME credentials that are bound to the Grant.</p>
+    <div class="steps">
+      <div class="step"><h3>Team requests a Grant</h3><p>DNS names inside the Team's own Zones, a Certificate Profile, a reason and a ticket.</p></div>
+      <div class="step"><h3>IT-Security approves</h3><p>An Approver reviews the request in the Triage inbox. One decision, written to the audit log.</p></div>
+      <div class="step"><h3>Team enrolls machines</h3><p>Each machine gets a one-time External Account Binding key for certbot, lego, cert-manager or Traefik.</p></div>
+      <div class="step"><h3>Certificates renew themselves</h3><p>The ACME client issues and renews certificates for as long as the Grant is active.</p></div>
+    </div>
+    <figure class="demo">
+      <img class="shot" src="screenshots/flow.gif" alt="Animation: a Team member requests a Grant, IT-Security approves it, the Team Admin enrolls a machine, and certificates are issued" loading="lazy" width="960" height="600">
+      <figcaption>The whole flow in the console, from request to enrolled machine.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+
+    <div class="feature">
+      <div>
+        <div class="kicker">Requesting</div>
+        <h3>Ask for names, not for certificates</h3>
+        <p>A Grant covers a set of DNS names for up to a year. The form checks every name against the Team's Zones and shows the certificate subject before you submit.</p>
+        <ul>
+          <li>Names must fall inside a Zone the Team owns</li>
+          <li>The Certificate Profile fixes key types, lifetimes and wildcard rules</li>
+          <li>Ticket keys link the request to your change process</li>
+        </ul>
+      </div>
+      <a class="zoom" href="screenshots/request-grant.png"><img class="shot" src="screenshots/request-grant.png" alt="Request a Grant form with names, Profile and live validation" loading="lazy" width="1440" height="900"></a>
+    </div>
+
+    <div class="feature flip">
+      <div>
+        <div class="kicker">Approving</div>
+        <h3>A Triage inbox for IT-Security</h3>
+        <p>Approvers work through queues instead of a flat list: pending requests, requests waiting too long, Grants about to end, active wildcards, and Grants that were never enrolled or have gone idle.</p>
+        <p>Approve or reject in bulk. Revoke a Grant and every certificate under it is revoked with it.</p>
+      </div>
+      <a class="zoom" href="screenshots/triage.png"><img class="shot" src="screenshots/triage.png" alt="Triage inbox with queues for pending, ending, wildcard and idle Grants" loading="lazy" width="1440" height="900"></a>
+    </div>
+
+    <div class="feature">
+      <div>
+        <div class="kicker">Enrolling</div>
+        <h3>Standard ACME clients, no agent</h3>
+        <p>still-certs speaks ACME (RFC 8555) with mandatory External Account Binding. The console hands out a one-time key per machine and prints the command to run.</p>
+        <ul>
+          <li>Works with certbot, lego, cert-manager and Traefik</li>
+          <li>No DNS-01 or HTTP-01: the approved Grant is the proof of control</li>
+          <li>Each machine is its own ACME account and can be revoked alone</li>
+        </ul>
+      </div>
+      <a class="zoom" href="screenshots/enroll.png"><img class="shot" src="screenshots/enroll.png" alt="Enroll a machine dialog with EAB key ID, HMAC key and client commands" loading="lazy" width="1440" height="900"></a>
+    </div>
+
+    <div class="feature flip">
+      <div>
+        <div class="kicker">Grants</div>
+        <h3>Everything about a Grant in one place</h3>
+        <p>The Grant drawer shows its names, Profile, enrolled machines, issued certificates and history. Team Admins enroll and remove machines; Approvers decide and revoke.</p>
+      </div>
+      <a class="zoom" href="screenshots/grant.png"><img class="shot" src="screenshots/grant.png" alt="Grant detail drawer with names, machines and certificates" loading="lazy" width="1440" height="900"></a>
+    </div>
+
+    <div class="feature">
+      <div>
+        <div class="kicker">Certificates</div>
+        <h3>See what's issued, and when it expires</h3>
+        <p>Every certificate with its serial, machine, lifetime and status. Open one to see its details, download the PEM chain, or revoke it.</p>
+        <p>The CA publishes a CRL at <code>/crl</code>, and each certificate carries the CRL and issuer URLs.</p>
+      </div>
+      <a class="zoom" href="screenshots/certificates.png"><img class="shot" src="screenshots/certificates.png" alt="Certificates list with serials, machines, expiry and status" loading="lazy" width="1440" height="900"></a>
+    </div>
+
+    <div class="feature flip">
+      <div>
+        <div class="kicker">Policy</div>
+        <h3>Certificate Profiles enforce the rules</h3>
+        <p>A Profile sets allowed key algorithms, certificate and Grant lifetimes, name suffixes, wildcard permission and the Organizations that may appear in the subject. Every issuance and renewal is checked against it.</p>
+      </div>
+      <a class="zoom" href="screenshots/profiles.png"><img class="shot" src="screenshots/profiles.png" alt="Certificate Profiles with key types, lifetimes and suffixes" loading="lazy" width="1440" height="900"></a>
+    </div>
+
+    <div class="feature">
+      <div>
+        <div class="kicker">Ownership</div>
+        <h3>Teams and Zones from your directory</h3>
+        <p>A Team maps to two directory groups, one for members and one for Team Admins. Each Zone belongs to exactly one Team, so two Teams can never request the same names.</p>
+      </div>
+      <a class="zoom" href="screenshots/teams.png"><img class="shot" src="screenshots/teams.png" alt="Teams list with member and admin directory groups" loading="lazy" width="1440" height="900"></a>
+    </div>
+
+    <div class="feature flip">
+      <div>
+        <div class="kicker">Notifications</div>
+        <h3>Mail when it matters, as often as you like</h3>
+        <p>Each person picks which categories they get, either immediately or as a daily or weekly digest. Teams and admins can add webhooks, signed with HMAC-SHA256.</p>
+        <ul>
+          <li>Decisions, revocations and enrollments</li>
+          <li>Expiry and overdue-renewal warnings</li>
+          <li>Rejected certificate requests</li>
+        </ul>
+      </div>
+      <a class="zoom" href="screenshots/my-notifications.png"><img class="shot" src="screenshots/my-notifications.png" alt="Personal notification settings with categories and rhythm" loading="lazy" width="1440" height="900"></a>
+    </div>
+
+    <div class="feature">
+      <div>
+        <div class="kicker">Audit</div>
+        <h3>A tamper-evident audit log</h3>
+        <p>Every decision is appended to a hash-chained log. Auditors can read it and filter it, and a verification endpoint recomputes the chain to prove nothing was changed or removed.</p>
+      </div>
+      <a class="zoom" href="screenshots/audit.png"><img class="shot" src="screenshots/audit.png" alt="Audit log with actors, actions and hash chain" loading="lazy" width="1440" height="900"></a>
+    </div>
+
+    <div class="feature flip">
+      <div>
+        <div class="kicker">Operations</div>
+        <h3>GitOps first, console second</h3>
+        <p>Admins can manage SMTP, webhooks and other settings in the console. Anything set in the config file is locked there, so a fully file-configured installation stays reproducible.</p>
+      </div>
+      <a class="zoom" href="screenshots/settings.png"><img class="shot" src="screenshots/settings.png" alt="Settings page with values locked by the config file" loading="lazy" width="1440" height="900"></a>
+    </div>
+
+  </div>
+</section>
+
+<section class="alt">
+  <div class="wrap">
+    <div class="kicker">Under the hood</div>
+    <h2>Small enough to run anywhere</h2>
+    <p class="intro">One binary, one SQLite file, no external services besides your identity provider.</p>
+    <div class="grid3">
+      <div class="card"><h3>Your own CA</h3><p>Import an Issuing CA signed by your corporate root, or generate a new Root and Issuing CA. The CA key is encrypted at rest.</p></div>
+      <div class="card"><h3>Roles from OIDC</h3><p>Team member, Team Admin, Approver, Auditor and Admin come from groups in Keycloak, Entra ID or any OIDC provider.</p></div>
+      <div class="card"><h3>REST API</h3><p>The console runs on the same REST API you can automate against, with the same roles and audit trail.</p></div>
+      <div class="card"><h3>Embedded console</h3><p>The web console ships inside the binary. Nothing extra to build or host.</p></div>
+      <div class="card"><h3>SQLite storage</h3><p>All state is in one database file. Back it up together with the encryption key.</p></div>
+      <div class="card"><h3>Behind your proxy</h3><p>still-certs serves plain HTTP and expects TLS to be terminated by your reverse proxy or ingress.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="quickstart">
+  <div class="wrap">
+    <div class="kicker">Quick start</div>
+    <h2>Try it on your laptop</h2>
+    <p class="intro">The repository includes a development identity provider and example data, so you can click through everything in a few minutes.</p>
+    <div class="two">
+      <pre><span class="c"># terminal 1: development identity provider</span>
+go run ./tools/devoidc
+
+<span class="c"># terminal 2: still-certs, generates a throwaway CA</span>
+go run ./cmd/still-certs serve -config deploy/local/config.yaml
+
+<span class="c"># terminal 3: HTTPS front-end for ACME clients</span>
+go run ./tools/devtls
+
+<span class="c"># terminal 4: example Teams, Grants, certificates</span>
+go run ./tools/devseed</pre>
+      <div>
+        <p>Then open <code>http://127.0.0.1:8080</code> and sign in as any of the example users.</p>
+        <p>To issue a real certificate with lego or certbot, follow the <a href="https://github.com/hendrikstill/still-certs/blob/master/docs/local-setup.md">local setup guide</a>.</p>
+        <p>
+          <a href="https://github.com/hendrikstill/still-certs/blob/master/docs/operator-guide.md">Operator guide</a> ·
+          <a href="https://github.com/hendrikstill/still-certs/blob/master/docs/user-guide.md">User guide</a> ·
+          <a href="https://github.com/hendrikstill/still-certs/blob/master/docs/acme.md">ACME clients</a> ·
+          <a href="https://github.com/hendrikstill/still-certs/blob/master/docs/api.md">REST API</a>
+        </p>
+      </div>
+    </div>
+  </div>
+</section>
+
+/main>
+
+<footer>
+  <div class="wrap">
+    <span>still-certs</span>
+    <a href="https://github.com/hendrikstill/still-certs">github.com/hendrikstill/still-certs</a>
+  </div>
+</footer>
+
+</body>
+</html>

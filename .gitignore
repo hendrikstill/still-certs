@@ -3,3 +3,4 @@
 *.db-*
 .scratch/
 /deploy/local/data/
+node_modules/

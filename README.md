@@ -2,6 +2,8 @@
 
 An internal certificate authority for corporate TLS, shipped as one Go binary.
 
+Product website with screenshots: [hendrikstill.github.io/still-certs](https://hendrikstill.github.io/still-certs/) (source in [`site/`](site/)).
+
 Teams request a **Grant** for DNS names in their own **Zones**. IT-Security approves it once. From then on, workloads get and renew **Certificates** automatically over standard ACME (certbot, cert-manager, Traefik, lego) with External Account Binding. No human is involved in renewals. Every decision is written to a hash-chained audit log.
 
 ```
@@ -68,6 +70,18 @@ go vet ./... && go test ./...
 The integration tests in `internal/app` drive the whole application through its HTTP interface.
 
 Development helpers live in `tools/`: `devoidc` (an OIDC issuer with a user picker), `devtls` (an HTTPS front-end) and `devseed` (example data). See [Local setup](docs/local-setup.md).
+
+### Website
+
+The product website in `site/` is static HTML and CSS. The `Pages` workflow deploys it to GitHub Pages on every push to `master` that touches `site/`. In the repository settings, set Pages → Source to **GitHub Actions**.
+
+After a UI change, regenerate the screenshots and the usage GIF (`site/screenshots/flow.gif`):
+
+```sh
+./tools/screenshots/run.sh
+```
+
+The script builds still-certs, starts it with `devoidc` on spare ports, seeds example data and drives headless Chromium. It needs Node 22+ with npm and Chromium; set `CHROMIUM=` to point at another browser binary.
 
 ## Status
 

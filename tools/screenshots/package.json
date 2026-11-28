@@ -1,0 +1,10 @@
+{
+  "name": "still-certs-screenshots",
+  "private": true,
+  "type": "module",
+  "description": "Captures the product website screenshots and usage GIF; see run.sh.",
+  "dependencies": {
+    "gifenc": "^1.0.3",
+    "pngjs": "^7.0.0"
+  }
+}

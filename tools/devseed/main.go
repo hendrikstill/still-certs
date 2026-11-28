@@ -40,7 +40,7 @@ func trustDevTLS() {
 		pool = x509.NewCertPool()
 	}
 	pool.AppendCertsFromPEM(pem)
-	http.DefaultClient = &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
+	http.DefaultClient = &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: &tls.Config{RootCAs: pool}}}
 }
 
 func token(sub, groups string) string {
