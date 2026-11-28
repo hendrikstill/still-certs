@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -309,6 +310,9 @@ func (a *App) createCA(ctx context.Context, cfg CAConfig, sealer *seal.Sealer) (
 	issKeyPEM, err := ca.KeyPEM(h.IssuingKey)
 	if err != nil {
 		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.RootKeyOut), 0o700); err != nil {
+		return nil, fmt.Errorf("write root key: %w", err)
 	}
 	f, err := os.OpenFile(cfg.RootKeyOut, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
