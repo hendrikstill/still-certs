@@ -18,9 +18,11 @@ type fakeMailer struct {
 	sent     []notify.Mail
 	attempts int
 	fail     func(notify.Mail) bool
+	delay    time.Duration
 }
 
 func (f *fakeMailer) Send(m notify.Mail) error {
+	time.Sleep(f.delay)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.attempts++
@@ -346,4 +348,29 @@ func TestRejectedIssuanceIsAuditedAndMailedOncePerMachinePerDay(t *testing.T) {
 	e.clock.Advance(25 * time.Hour)
 	reject()
 	eventually(t, "second failure mail after 24h", func() bool { return e.mailsTo(ops, "Certificate request rejected") == 2 })
+}
+
+func TestTwoNodesSendEachMailOnce(t *testing.T) {
+	e := newEnv(t)
+	e.mail.delay = 20 * time.Millisecond
+	e.secondNode()
+	names := []string{"a.shop.corp", "b.shop.corp", "c.shop.corp", "d.shop.corp", "e.shop.corp"}
+	e.approvedGrant("shop", "shop.corp", names[0])
+	for _, n := range names[1:] {
+		e.approve(e.requestGrant("shop", "web", n).ID)
+	}
+	for _, n := range names {
+		e.mailTo("shop-ops@example.corp", n)
+	}
+	time.Sleep(200 * time.Millisecond)
+	sent, _ := e.mail.snapshot()
+	seen := map[string]int{}
+	for _, m := range sent {
+		seen[m.To+" "+m.Subject]++
+	}
+	for k, n := range seen {
+		if n > 1 {
+			t.Errorf("%q sent %d times", k, n)
+		}
+	}
 }

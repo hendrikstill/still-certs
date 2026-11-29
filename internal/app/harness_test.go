@@ -116,16 +116,15 @@ func (f *fakeOIDC) tokenWithClaims(t *testing.T, subject string, extra map[strin
 }
 
 type env struct {
-	t      *testing.T
-	url    string
-	clock  *fakeClock
-	oidc   *fakeOIDC
-	dbPath string
-	cfg    app.Config
-	stop   func()
-	teams  map[string]bool
-	mail   *fakeMailer
-	hooks  *hookReceiver
+	t     *testing.T
+	url   string
+	clock *fakeClock
+	oidc  *fakeOIDC
+	cfg   app.Config
+	stop  func()
+	teams map[string]bool
+	mail  *fakeMailer
+	hooks *hookReceiver
 }
 
 type envOption func(*app.Config)
@@ -139,6 +138,7 @@ func newEnv(t *testing.T, opts ...envOption) *env {
 	rand.Read(kek)
 	cfg := app.Config{
 		DatabasePath:     filepath.Join(dir, "still-certs.db"),
+		DatabaseURL:      testDatabaseURL(t),
 		KeyEncryptionKey: kek,
 		OIDC: app.OIDCConfig{
 			Issuer:         oidc.srv.URL,
@@ -158,7 +158,7 @@ func newEnv(t *testing.T, opts ...envOption) *env {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	e := &env{t: t, clock: clock, oidc: oidc, dbPath: cfg.DatabasePath, cfg: cfg, teams: map[string]bool{}, mail: &fakeMailer{}, hooks: newHookReceiver(t)}
+	e := &env{t: t, clock: clock, oidc: oidc, cfg: cfg, teams: map[string]bool{}, mail: &fakeMailer{}, hooks: newHookReceiver(t)}
 	e.start()
 	t.Cleanup(func() { e.stop() })
 	return e
@@ -181,6 +181,16 @@ func (e *env) start() {
 	srv.Config.Handler = a.Handler()
 	srv.Start()
 	e.stop = func() { srv.Close(); a.Close() }
+}
+
+// secondNode runs another instance on the same database and mailer, as in a multi-node deployment.
+func (e *env) secondNode() {
+	e.t.Helper()
+	a, err := app.New(e.t.Context(), e.cfg, app.WithClock(e.clock), app.WithHTTPClient(e.hooks.srv.Client()), app.WithMailer(e.mail))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { a.Close() })
 }
 
 func (e *env) restart() {

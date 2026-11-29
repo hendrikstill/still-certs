@@ -34,8 +34,12 @@ import (
 )
 
 type Config struct {
-	Listen       string `yaml:"listen"`
-	ExternalURL  string `yaml:"externalURL"`
+	Listen      string `yaml:"listen"`
+	ExternalURL string `yaml:"externalURL"`
+	// DatabaseURL (postgres://…) selects PostgreSQL or CockroachDB, required in production. It may
+	// carry a password, so STILL_CERTS_DATABASE_URL overrides it. Without it, still-certs uses the
+	// SQLite file at DatabasePath, for evaluation on a single node.
+	DatabaseURL  string `yaml:"databaseURL"`
 	DatabasePath string `yaml:"databasePath"`
 	// KeyEncryptionKey (32 bytes) encrypts secrets at rest. In the config file it is base64 under
 	// keyEncryptionKey, or supplied via the STILL_CERTS_KEK environment variable.
@@ -100,7 +104,8 @@ type CAConfig struct {
 	RootCertFile    string `yaml:"rootCertFile"`
 }
 
-// LoadConfig reads a YAML config file; STILL_CERTS_KEK overrides keyEncryptionKey.
+// LoadConfig reads a YAML config file; STILL_CERTS_KEK overrides keyEncryptionKey and
+// STILL_CERTS_DATABASE_URL overrides databaseURL.
 func LoadConfig(path string) (Config, error) {
 	var raw struct {
 		Config           `yaml:",inline"`
@@ -125,6 +130,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if cfg.KeyEncryptionKey, err = base64.StdEncoding.DecodeString(kek); err != nil {
 		return Config{}, fmt.Errorf("keyEncryptionKey must be base64: %w", err)
+	}
+	if env := os.Getenv("STILL_CERTS_DATABASE_URL"); env != "" {
+		cfg.DatabaseURL = env
 	}
 	if cfg.Listen == "" {
 		cfg.Listen = ":8443"
@@ -166,7 +174,7 @@ func New(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	if a.db, err = store.Open(cfg.DatabasePath); err != nil {
+	if a.db, err = store.Open(ctx, store.Config{Path: cfg.DatabasePath, URL: cfg.DatabaseURL}); err != nil {
 		return nil, err
 	}
 	if a.ca, err = a.loadCA(ctx, cfg.CA, sealer); err != nil {

@@ -2,6 +2,10 @@
 # TLS is expected to be terminated in front of still-certs for now; externalURL must be the public https URL.
 listen: ":8080"
 externalURL: "https://certs.example.corp"
+# PostgreSQL or CockroachDB, required for production and for several nodes. The URL may carry a
+# password, so prefer the STILL_CERTS_DATABASE_URL environment variable over putting it here.
+# databaseURL: "postgres://still_certs@db.example.corp:5432/still_certs?sslmode=verify-full"
+# Without databaseURL, still-certs uses this SQLite file (single node, for evaluation).
 databasePath: "/var/lib/still-certs/still-certs.db"
 
 # 32 random bytes, base64. Prefer the STILL_CERTS_KEK environment variable over putting it here.

@@ -98,15 +98,7 @@ func New(db *sql.DB, log *audit.Log, c clock.Clock, s *seal.Sealer, authority *c
 }
 
 func (s *Service) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	if err := fn(tx); err != nil {
-		tx.Rollback()
-		return err
-	}
-	return tx.Commit()
+	return store.InTx(ctx, s.db, fn)
 }
 
 func userActor(p identity.Principal) string { return "user:" + p.Subject }
@@ -145,6 +137,8 @@ func (s *Service) CreateProfile(ctx context.Context, p identity.Principal, prof 
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		if _, err := loadProfile(ctx, tx, prof.Name); err == nil {
 			return errf(KindConflict, "profile %q already exists", prof.Name)
+		} else if KindOf(err) != KindNotFound {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO profiles (name, spec) VALUES (?, ?)`, prof.Name, string(spec)); err != nil {
 			return err
@@ -906,6 +900,8 @@ func (s *Service) ChangeAccountKey(ctx context.Context, id, thumbprint, jwk stri
 		}
 		if _, err := s.accountWhere(ctx, tx, "thumbprint", thumbprint); err == nil {
 			return errf(KindConflict, "new key is already in use by an account")
+		} else if KindOf(err) != KindNotFound {
+			return err
 		}
 		a.JWK = jwk
 		if _, err := tx.ExecContext(ctx, `UPDATE acme_accounts SET thumbprint = ?, jwk = ? WHERE id = ?`, thumbprint, jwk, a.ID); err != nil {

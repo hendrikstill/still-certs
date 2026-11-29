@@ -17,9 +17,12 @@ import (
 
 	"github.com/hendrikstill/still-certs/internal/audit"
 	"github.com/hendrikstill/still-certs/internal/clock"
+	"github.com/hendrikstill/still-certs/internal/store"
 )
 
 const (
+	// claimLease is how long a node owns a delivery it is sending; after a crash another node retries it then.
+	claimLease = 5 * time.Minute
 	// GiveUp is how long a delivery is retried before it is reported as failed.
 	GiveUp      = 24 * time.Hour
 	maxBackoff  = time.Hour
@@ -138,35 +141,32 @@ type delivery struct {
 
 // fanOut turns new audit events into deliveries and advances the cursor in one transaction.
 func (n *Notifier) fanOut(ctx context.Context) error {
-	tx, err := n.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var cursor int64
-	if err := tx.QueryRowContext(ctx, `SELECT seq FROM notify_cursor WHERE id = 1`).Scan(&cursor); err != nil {
-		return err
-	}
-	events, err := n.audit.After(ctx, tx, cursor, batchEvents)
-	if err != nil || len(events) == 0 {
-		return err
-	}
-	now := n.clock.Now().UnixNano()
-	for _, ev := range events {
-		ds, err := n.route(ctx, tx, ev)
-		if err != nil {
+	return store.InTx(ctx, n.db, func(tx *sql.Tx) error {
+		var cursor int64
+		if err := tx.QueryRowContext(ctx, `SELECT seq FROM notify_cursor WHERE id = 1`).Scan(&cursor); err != nil {
 			return err
 		}
-		for _, d := range ds {
-			if err := insertDelivery(ctx, tx, ev.Seq, d, now); err != nil {
+		events, err := n.audit.After(ctx, tx, cursor, batchEvents)
+		if err != nil || len(events) == 0 {
+			return err
+		}
+		now := n.clock.Now().UnixNano()
+		for _, ev := range events {
+			ds, err := n.route(ctx, tx, ev)
+			if err != nil {
 				return err
 			}
+			for _, d := range ds {
+				if err := insertDelivery(ctx, tx, ev.Seq, d, now); err != nil {
+					return err
+				}
+			}
 		}
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE notify_cursor SET seq = ? WHERE id = 1`, events[len(events)-1].Seq); err != nil {
-		return err
-	}
-	return tx.Commit()
+		if _, err := tx.ExecContext(ctx, `UPDATE notify_cursor SET seq = ? WHERE id = 1`, events[len(events)-1].Seq); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // insertDelivery queues d; eventSeq is 0 for deliveries that bundle several events, such as Digests.
@@ -184,13 +184,13 @@ type due struct {
 	id, channel, recipient, grantID, payload string
 	eventSeq                                 int64
 	attempts                                 int
-	created                                  int64
+	created, nextAttempt                     int64
 }
 
 // deliver sends due deliveries outside any transaction, so slow servers never block the database.
 func (n *Notifier) deliver(ctx context.Context) error {
 	now := n.clock.Now()
-	rows, err := n.db.QueryContext(ctx, `SELECT id, channel, recipient, grant_id, payload, event_seq, attempts, created_at FROM deliveries
+	rows, err := n.db.QueryContext(ctx, `SELECT id, channel, recipient, grant_id, payload, event_seq, attempts, created_at, next_attempt_at FROM deliveries
 		WHERE status = ? AND next_attempt_at <= ? ORDER BY created_at LIMIT ?`, statusPending, now.UnixNano(), batchSends)
 	if err != nil {
 		return err
@@ -198,7 +198,7 @@ func (n *Notifier) deliver(ctx context.Context) error {
 	var batch []due
 	for rows.Next() {
 		var d due
-		if err := rows.Scan(&d.id, &d.channel, &d.recipient, &d.grantID, &d.payload, &d.eventSeq, &d.attempts, &d.created); err != nil {
+		if err := rows.Scan(&d.id, &d.channel, &d.recipient, &d.grantID, &d.payload, &d.eventSeq, &d.attempts, &d.created, &d.nextAttempt); err != nil {
 			rows.Close()
 			return err
 		}
@@ -211,6 +211,19 @@ func (n *Notifier) deliver(ctx context.Context) error {
 	for _, d := range batch {
 		if ctx.Err() != nil {
 			return nil
+		}
+		// Claim the delivery, so another node polling the same database skips it while it is sent.
+		claim, err := n.db.ExecContext(ctx, `UPDATE deliveries SET next_attempt_at = ? WHERE id = ? AND status = ? AND next_attempt_at = ?`,
+			n.clock.Now().Add(claimLease).UnixNano(), d.id, statusPending, d.nextAttempt)
+		if err != nil {
+			return err
+		}
+		won, err := claim.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if won == 0 {
+			continue
 		}
 		if err := n.record(ctx, d, n.send(ctx, d)); err != nil {
 			return err
@@ -250,21 +263,18 @@ func (n *Notifier) record(ctx context.Context, d due, sendErr error) error {
 			attempts, sendErr.Error(), now.Add(backoff(attempts)).UnixNano(), d.id)
 		return err
 	}
-	tx, err := n.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET status = ?, attempts = ?, last_error = ? WHERE id = ?`, statusFailed, attempts, sendErr.Error(), d.id); err != nil {
-		return err
-	}
-	subject := auditSubject(d.id, d.grantID)
-	if err := n.audit.Append(ctx, tx, "system:notifier", "notification.failed", subject, map[string]any{
-		"deliveryId": d.id, "channel": d.channel, "recipient": d.recipient, "eventSeq": d.eventSeq, "attempts": attempts, "error": sendErr.Error(),
-	}); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return store.InTx(ctx, n.db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET status = ?, attempts = ?, last_error = ? WHERE id = ?`, statusFailed, attempts, sendErr.Error(), d.id); err != nil {
+			return err
+		}
+		subject := auditSubject(d.id, d.grantID)
+		if err := n.audit.Append(ctx, tx, "system:notifier", "notification.failed", subject, map[string]any{
+			"deliveryId": d.id, "channel": d.channel, "recipient": d.recipient, "eventSeq": d.eventSeq, "attempts": attempts, "error": sendErr.Error(),
+		}); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // backoff doubles from one minute up to an hour.

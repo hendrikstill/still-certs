@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -60,7 +61,10 @@ func (n *Notifier) noticeDeliveries(ctx context.Context, tx store.DBTX, ev audit
 
 // noticeGrants loads every Grant a notice was sent about, in the order of its events.
 func noticeGrants(ctx context.Context, tx store.DBTX, noticeID string) ([]grantInfo, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT subject FROM audit_events WHERE action = 'grant.notice_sent' AND json_extract(details, '$.noticeId') = ? ORDER BY seq`, noticeID)
+	// details is json.Marshal output (no spaces), so matching its text works in every dialect.
+	id, _ := json.Marshal(noticeID)
+	like := `%"noticeId":` + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(string(id)) + "%"
+	rows, err := tx.QueryContext(ctx, `SELECT subject FROM audit_events WHERE action = 'grant.notice_sent' AND details LIKE ? ESCAPE '\' ORDER BY seq`, like)
 	if err != nil {
 		return nil, err
 	}

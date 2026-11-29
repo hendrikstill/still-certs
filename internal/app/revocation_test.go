@@ -1,12 +1,15 @@
 package app_test
 
 import (
+	"bytes"
 	"crypto/x509"
-	"database/sql"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"sync"
 	"testing"
 
-	_ "modernc.org/sqlite"
+	"github.com/hendrikstill/still-certs/internal/store"
 )
 
 func (e *env) crlSerials() map[string]bool {
@@ -112,7 +115,7 @@ func TestAuditLogIsReadableByAuditorsAndDetectsTampering(t *testing.T) {
 		t.Fatal("untampered audit chain reported invalid")
 	}
 
-	db, err := sql.Open("sqlite", e.dbPath)
+	db, err := store.Open(t.Context(), store.Config{Path: e.cfg.DatabasePath, URL: e.cfg.DatabaseURL})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,5 +147,37 @@ func TestGrantRevocationAuditsEachCertificateAndAccount(t *testing.T) {
 	}
 	if !certRevoked || !accountDeactivated {
 		t.Errorf("certificate.revoked=%v acme_account.deactivated=%v, want both audited", certRevoked, accountDeactivated)
+	}
+}
+
+func TestConcurrentChangesKeepTheAuditChainValid(t *testing.T) {
+	e := newEnv(t)
+	token := e.approver()
+	var wg sync.WaitGroup
+	statuses := make([]int, 12)
+	for i := range statuses {
+		wg.Go(func() {
+			b, _ := json.Marshal(map[string]string{"id": fmt.Sprintf("team%d", i), "displayName": "Team", "memberGroup": fmt.Sprintf("g%d", i)})
+			req, _ := http.NewRequest("POST", e.url+"/api/v1/teams", bytes.NewReader(b))
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("Content-Type", "application/json")
+			if res, err := http.DefaultClient.Do(req); err == nil {
+				statuses[i] = res.StatusCode
+				res.Body.Close()
+			}
+		})
+	}
+	wg.Wait()
+	for i, s := range statuses {
+		if s != http.StatusCreated {
+			t.Errorf("request %d: status %d, want 201", i, s)
+		}
+	}
+	var v struct {
+		Valid bool `json:"valid"`
+	}
+	e.call(e.auditor(), "GET", "/api/v1/audit/verify", nil, http.StatusOK, &v)
+	if !v.Valid {
+		t.Error("audit chain invalid after concurrent changes")
 	}
 }

@@ -135,6 +135,25 @@ rm -rf deploy/local/data
 
 The next start generates a new CA. Restart `devtls` too, since it writes its certificate into the same directory.
 
+## PostgreSQL or CockroachDB instead of SQLite
+
+The local config uses SQLite. To try the production database, start one in a container and point still-certs at it. A new database generates a new CA, so start from an empty `deploy/local/data/` (see [Reset](#reset)); otherwise still-certs refuses to overwrite the existing root key.
+
+```sh
+podman run -d --rm --name still-certs-pg -p 127.0.0.1:5432:5432 \
+  -e POSTGRES_USER=still_certs -e POSTGRES_PASSWORD=still_certs docker.io/library/postgres:17-alpine
+STILL_CERTS_DATABASE_URL='postgres://still_certs:still_certs@127.0.0.1:5432/still_certs?sslmode=disable' \
+  go run ./cmd/still-certs serve -config deploy/local/config.yaml
+
+# or CockroachDB
+podman run -d --rm --name still-certs-crdb -p 127.0.0.1:26257:26257 \
+  docker.io/cockroachdb/cockroach:latest-v25.2 start-single-node --insecure
+STILL_CERTS_DATABASE_URL='postgresql://root@127.0.0.1:26257/defaultdb?sslmode=disable' \
+  go run ./cmd/still-certs serve -config deploy/local/config.yaml
+```
+
+To run a second node, start another `serve` with the same URL, from a copy of the config with a different `listen` port. To reset, remove the container (`podman rm -f still-certs-pg`) together with `deploy/local/data`.
+
 ## Different ports
 
 If a tool exits with "address already in use", or a client sees a certificate that isn't `still-certs devtls`, another program already holds the port. Check with `ss -ltnp`.

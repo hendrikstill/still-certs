@@ -68,8 +68,10 @@ func (w *where) addSearch(q string) {
 		return
 	}
 	like := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(q) + "%"
-	w.add(`(names LIKE ? ESCAPE '\' OR team LIKE ? ESCAPE '\' OR tickets LIKE ? ESCAPE '\'
-		OR EXISTS (SELECT 1 FROM teams t WHERE t.id = grants.team AND t.display_name LIKE ? ESCAPE '\'))`, like, like, like, like)
+	// LIKE ignores case in SQLite but not in PostgreSQL; LOWER makes both match alike.
+	like = strings.ToLower(like)
+	w.add(`(LOWER(names) LIKE ? ESCAPE '\' OR LOWER(team) LIKE ? ESCAPE '\' OR LOWER(tickets) LIKE ? ESCAPE '\'
+		OR EXISTS (SELECT 1 FROM teams t WHERE t.id = grants.team AND LOWER(t.display_name) LIKE ? ESCAPE '\'))`, like, like, like, like)
 }
 
 // GrantQueues are the sizes of the Triage queues with the thresholds that define them.

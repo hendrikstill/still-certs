@@ -9,6 +9,7 @@ import (
 
 	"github.com/hendrikstill/still-certs/internal/governance"
 	"github.com/hendrikstill/still-certs/internal/paging"
+	"github.com/hendrikstill/still-certs/internal/store"
 )
 
 // DeliveryView is a delivery's metadata; the rendered message is never shown.
@@ -66,30 +67,27 @@ func (n *Notifier) Deliveries(ctx context.Context, status string, page paging.Re
 
 // Resend queues a failed delivery again, as if new: fresh backoff and 24h until it is given up.
 func (n *Notifier) Resend(ctx context.Context, actor, id string) error {
-	tx, err := n.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var status, channel, recipient, grantID string
-	err = tx.QueryRowContext(ctx, `SELECT status, channel, recipient, grant_id FROM deliveries WHERE id = ?`, id).Scan(&status, &channel, &recipient, &grantID)
-	if err == sql.ErrNoRows {
-		return &governance.Error{Kind: governance.KindNotFound, Msg: fmt.Sprintf("delivery %q not found", id)}
-	}
-	if err != nil {
-		return err
-	}
-	if status != statusFailed {
-		return &governance.Error{Kind: governance.KindConflict, Msg: fmt.Sprintf("delivery is %s; only failed deliveries can be resent", status)}
-	}
-	now := n.clock.Now().UnixNano()
-	if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET status = ?, attempts = 0, created_at = ?, next_attempt_at = ? WHERE id = ?`, statusPending, now, now, id); err != nil {
-		return err
-	}
-	if err := n.audit.Append(ctx, tx, actor, "notification.resent", auditSubject(id, grantID), map[string]any{"deliveryId": id, "channel": channel, "recipient": recipient}); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return store.InTx(ctx, n.db, func(tx *sql.Tx) error {
+		var status, channel, recipient, grantID string
+		err := tx.QueryRowContext(ctx, `SELECT status, channel, recipient, grant_id FROM deliveries WHERE id = ?`, id).Scan(&status, &channel, &recipient, &grantID)
+		if err == sql.ErrNoRows {
+			return &governance.Error{Kind: governance.KindNotFound, Msg: fmt.Sprintf("delivery %q not found", id)}
+		}
+		if err != nil {
+			return err
+		}
+		if status != statusFailed {
+			return &governance.Error{Kind: governance.KindConflict, Msg: fmt.Sprintf("delivery is %s; only failed deliveries can be resent", status)}
+		}
+		now := n.clock.Now().UnixNano()
+		if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET status = ?, attempts = 0, created_at = ?, next_attempt_at = ? WHERE id = ?`, statusPending, now, now, id); err != nil {
+			return err
+		}
+		if err := n.audit.Append(ctx, tx, actor, "notification.resent", auditSubject(id, grantID), map[string]any{"deliveryId": id, "channel": channel, "recipient": recipient}); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // ErrMailFailed wraps the mail server's answer to a test mail.

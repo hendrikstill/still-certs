@@ -25,6 +25,7 @@ import (
 	"github.com/hendrikstill/still-certs/internal/notify"
 	"github.com/hendrikstill/still-certs/internal/policy"
 	"github.com/hendrikstill/still-certs/internal/seal"
+	"github.com/hendrikstill/still-certs/internal/store"
 )
 
 // Values are the settings that can be changed in the console.
@@ -313,35 +314,32 @@ func (s *Service) Update(ctx context.Context, p identity.Principal, patch map[st
 }
 
 func (s *Service) store(ctx context.Context, p identity.Principal, console map[string]Values, changes []Change) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	now := s.clock.Now().UnixNano()
-	for _, c := range changes {
-		st, _ := byKey(c.Setting)
-		v, ok := console[c.Setting]
-		if !ok {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, c.Setting); err != nil {
+	return store.InTx(ctx, s.db, func(tx *sql.Tx) error {
+		now := s.clock.Now().UnixNano()
+		for _, c := range changes {
+			st, _ := byKey(c.Setting)
+			v, ok := console[c.Setting]
+			if !ok {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, c.Setting); err != nil {
+					return err
+				}
+				continue
+			}
+			b, err := json.Marshal(st.seal(v, s.sealer))
+			if err != nil {
 				return err
 			}
-			continue
+			if _, err := tx.ExecContext(ctx, `INSERT INTO settings (key, value, updated_at, updated_by) VALUES (?, ?, ?, ?)
+				ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
+				c.Setting, string(b), now, p.Subject); err != nil {
+				return err
+			}
 		}
-		b, err := json.Marshal(st.seal(v, s.sealer))
-		if err != nil {
+		if err := s.audit.Append(ctx, tx, "user:"+p.Subject, "settings.changed", "settings", map[string]any{"changes": changes}); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO settings (key, value, updated_at, updated_by) VALUES (?, ?, ?, ?)
-			ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
-			c.Setting, string(b), now, p.Subject); err != nil {
-			return err
-		}
-	}
-	if err := s.audit.Append(ctx, tx, "user:"+p.Subject, "settings.changed", "settings", map[string]any{"changes": changes}); err != nil {
-		return err
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
 // Export returns every setting's effective value as config-file YAML, without secrets.

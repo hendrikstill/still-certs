@@ -27,6 +27,7 @@ Team requests Grant ──► Approver (IT-Security) approves ──► Team cre
   - Team and global webhooks, signed with HMAC-SHA256.
   - Expiry and renewal warnings.
 - **Audit log**: append-only and hash-chained, with a verification endpoint.
+- **PostgreSQL or CockroachDB** for production with several nodes, or embedded SQLite to evaluate ([ADR 0007](docs/adr/0007-shared-sql-serializable-postgres-family.md)).
 - **Web console** embedded in the binary, with a **REST API** behind it.
 - **GitOps-friendly settings**: everything in the config file; values present there are locked in the console ([ADR 0006](docs/adr/0006-file-settings-lock-console-settings.md)).
 
@@ -38,6 +39,7 @@ Requirements: Go 1.26 and an OIDC provider (Keycloak or Entra ID).
 go build -o still-certs ./cmd/still-certs
 
 export STILL_CERTS_KEK=$(head -c32 /dev/urandom | base64)   # keep this safe: it encrypts the CA key
+export STILL_CERTS_DATABASE_URL='postgres://still_certs:…@db.corp/still_certs'  # omit to use SQLite
 cp deploy/config.example.yaml config.yaml                   # edit externalURL, oidc, ca
 ./still-certs serve -config config.yaml
 ```
@@ -67,7 +69,11 @@ For a first real installation, use `ca.mode: generate` with `ca.rootKeyOut` poin
 go vet ./... && go test ./...
 ```
 
-The integration tests in `internal/app` drive the whole application through its HTTP interface.
+The integration tests in `internal/app` drive the whole application through its HTTP interface. They use SQLite unless `STILL_CERTS_TEST_DATABASE_URL` points at a PostgreSQL or CockroachDB server, where each test gets a fresh database. To run the suite against all three in throwaway containers:
+
+```sh
+tools/dbtest/run.sh                    # sqlite postgres cockroach; PODMAN=docker for Docker
+```
 
 Development helpers live in `tools/`: `devoidc` (an OIDC issuer with a user picker), `devtls` (an HTTPS front-end) and `devseed` (example data). See [Local setup](docs/local-setup.md).
 
@@ -92,7 +98,6 @@ The following parts of the v1 spec are not implemented yet:
 - Profile Versions with grace periods
 - HTTP-01 for Grants
 - Audit Sinks
-- PostgreSQL (currently SQLite only, single node)
 - The CLI beyond `serve`
 - The MCP server
 - Packaging (RPM, OCI image, Helm chart)

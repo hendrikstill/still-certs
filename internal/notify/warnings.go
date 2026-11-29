@@ -83,44 +83,46 @@ func (n *Notifier) scan(ctx context.Context) error {
 	if now.Before(n.nextScan) {
 		return nil
 	}
-	tx, err := n.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	found, err := grantExpiries(ctx, tx, now)
-	if err != nil {
-		return err
-	}
-	certs, err := certificateWarnings(ctx, tx, now)
-	if err != nil {
-		return err
-	}
-	found = append(found, certs...)
-	if err := dropStale(ctx, tx, found, now); err != nil {
-		return err
-	}
-	for _, r := range found {
-		item, _ := json.Marshal(r.w)
-		var sent any
-		if r.superseded {
-			sent = now.UnixNano()
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO warnings (key, grant_id, item, deadline, raised_at, sent_at, superseded) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			r.key, r.grantID, string(item), r.deadline.UnixNano(), now.UnixNano(), sent, r.superseded); err != nil {
+	err := store.InTx(ctx, n.db, func(tx *sql.Tx) error {
+		found, err := grantExpiries(ctx, tx, now)
+		if err != nil {
 			return err
 		}
-	}
-	if err := n.sendBundles(ctx, tx, now); err != nil {
-		return err
-	}
-	if err := n.escalate(ctx, tx, now); err != nil {
-		return err
-	}
-	if err := n.sendDigests(ctx, tx, now); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
+		certs, err := certificateWarnings(ctx, tx, now)
+		if err != nil {
+			return err
+		}
+		found = append(found, certs...)
+		if err := dropStale(ctx, tx, found, now); err != nil {
+			return err
+		}
+		for _, r := range found {
+			item, _ := json.Marshal(r.w)
+			var sent any
+			if r.superseded {
+				sent = now.UnixNano()
+			}
+			superseded := 0
+			if r.superseded {
+				superseded = 1
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO warnings (key, grant_id, item, deadline, raised_at, sent_at, superseded) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING`,
+				r.key, r.grantID, string(item), r.deadline.UnixNano(), now.UnixNano(), sent, superseded); err != nil {
+				return err
+			}
+		}
+		if err := n.sendBundles(ctx, tx, now); err != nil {
+			return err
+		}
+		if err := n.escalate(ctx, tx, now); err != nil {
+			return err
+		}
+		if err := n.sendDigests(ctx, tx, now); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	n.nextScan = now.Add(scanInterval)

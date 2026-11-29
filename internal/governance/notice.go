@@ -41,8 +41,10 @@ func (s *Service) NotifyTeams(ctx context.Context, p identity.Principal, n Notic
 		return nil, errf(KindInvalid, "select between 1 and %d Grants", MaxBulk)
 	}
 	noticeID := newID("ntc_")
-	out := make([]BulkResult, 0, len(n.IDs))
+	var out []BulkResult
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		out = make([]BulkResult, 0, len(n.IDs)) // InTx may retry the closure
+
 		for _, id := range n.IDs {
 			r := BulkResult{ID: id, OK: true}
 			g, err := s.loadGrant(ctx, tx, id)

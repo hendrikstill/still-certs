@@ -12,7 +12,7 @@ still-certs is a single binary (`still-certs serve`). It contains:
 - the CA (`/crl`, `/ca/*.pem`)
 - a background notifier for e-mail and webhooks
 
-All state lives in one SQLite database, which runs on a single node. Secrets in the database are encrypted with a 32-byte **key encryption key** (KEK) that you supply at startup: the generated Issuing CA key, EAB HMAC keys, and the SMTP and webhook secrets. Users sign in through your OIDC provider; roles and Team membership come from the token's groups claim.
+All state lives in one database: PostgreSQL or CockroachDB in production, so several nodes can run side by side, or an embedded SQLite file for evaluation on a single node (see [Database](#database)). Secrets in the database are encrypted with a 32-byte **key encryption key** (KEK) that you supply at startup: the generated Issuing CA key, EAB HMAC keys, and the SMTP and webhook secrets. Users sign in through your OIDC provider; roles and Team membership come from the token's groups claim.
 
 ```
              TLS terminating proxy / ingress
@@ -23,13 +23,14 @@ All state lives in one SQLite database, which runs on a single node. Secrets in 
   │  notifier ──► SMTP, webhooks                    │
   └───────────────┬─────────────────────────────────┘
                   │
-            still-certs.db (SQLite, WAL)
+     PostgreSQL / CockroachDB   (or still-certs.db, SQLite)
 ```
 
 ## Requirements
 
 - Linux, either a VM or a container. The binary is static Go with the time zone database embedded.
 - A TLS-terminating reverse proxy or ingress in front. still-certs itself serves plain HTTP.
+- PostgreSQL 14 or later, or CockroachDB 23.2 or later. SQLite is enough to evaluate.
 - An OIDC provider: Keycloak or Entra ID.
 - Optionally, an SMTP relay for e-mail.
 
@@ -78,7 +79,7 @@ WantedBy=multi-user.target
 
 ### Kubernetes
 
-Run a single replica, because SQLite is single node. Use a `ReadWriteOnce` volume for `databasePath` and the `Recreate` deployment strategy. Store the KEK in a Secret and expose it as `STILL_CERTS_KEK`. Mount `config.yaml` from a ConfigMap; for GitOps, set `console.settingsReadOnly: true`, as described in [Settings and GitOps](#settings-and-gitops).
+With PostgreSQL or CockroachDB, run as many replicas as you like: put `STILL_CERTS_DATABASE_URL` in a Secret. With SQLite, run a single replica with a `ReadWriteOnce` volume for `databasePath` and the `Recreate` deployment strategy. Store the KEK in a Secret and expose it as `STILL_CERTS_KEK`. Mount `config.yaml` from a ConfigMap; for GitOps, set `console.settingsReadOnly: true`, as described in [Settings and GitOps](#settings-and-gitops).
 
 ## Configuration file
 
@@ -88,7 +89,8 @@ The complete example is in [`deploy/config.example.yaml`](../deploy/config.examp
 |---|---|---|
 | `listen` | `:8443` | Address the HTTP server listens on. The server speaks plain HTTP. |
 | `externalURL` | (required) | Public `https://` URL. It is embedded in every Certificate (CRL and CA Issuers URLs), in ACME URLs and in e-mail links. Relying parties must be able to reach it. |
-| `databasePath` | – | The SQLite file. Its directory must be writable, because of the WAL files. |
+| `databaseURL` | – | `postgres://…` URL of a PostgreSQL or CockroachDB database. Prefer the environment variable `STILL_CERTS_DATABASE_URL`, which overrides this key, because the URL may carry a password. See [Database](#database). |
+| `databasePath` | – | The SQLite file, used when `databaseURL` is empty. Its directory must be writable, because of the WAL files. |
 | `keyEncryptionKey` | – | Base64 encoding of 32 random bytes. Prefer the environment variable `STILL_CERTS_KEK`, which overrides this key. |
 | `oidc.*` | | See [OIDC](#oidc). |
 | `ca.*` | | See [Certificate authority](#certificate-authority). |
@@ -105,6 +107,22 @@ head -c32 /dev/urandom | base64
 ```
 
 **Back up the KEK separately from the database.** Without it the database is useless: the generated Issuing CA key, the EAB Tokens and the settings secrets cannot be decrypted. still-certs cannot rotate the KEK yet.
+
+## Database
+
+Set `databaseURL` (or `STILL_CERTS_DATABASE_URL`) for production:
+
+```sh
+STILL_CERTS_DATABASE_URL='postgres://still_certs:secret@db.corp:5432/still_certs?sslmode=verify-full'
+# CockroachDB
+STILL_CERTS_DATABASE_URL='postgresql://still_certs@crdb.corp:26257/still_certs?sslmode=verify-full&sslrootcert=/etc/still-certs/crdb-ca.pem'
+```
+
+- Create an empty database and a user that owns it. still-certs creates and migrates its tables at startup and refuses to start against a schema from a newer version.
+- Every node of a deployment uses the same database and the same KEK. Nodes coordinate only through the database: transactions are serializable and retried on conflicts, and each delivery is sent by exactly one node.
+- Without `databaseURL`, still-certs uses the SQLite file at `databasePath`. SQLite supports one node only. There is no migration from SQLite to PostgreSQL; start production on PostgreSQL.
+
+The design is recorded in [ADR 0007](adr/0007-shared-sql-serializable-postgres-family.md).
 
 ## Certificate authority
 
@@ -286,7 +304,7 @@ triage:
 
 Back up these three things, each in its own place:
 
-1. **The database.** Make a consistent online copy:
+1. **The database.** On PostgreSQL, use your usual backups (`pg_dump`, base backups with WAL archiving); on CockroachDB, `BACKUP DATABASE`. For SQLite, make a consistent online copy:
 
    ```sh
    sqlite3 /var/lib/still-certs/still-certs.db ".backup '/backup/still-certs-$(date +%F).db'"
@@ -296,7 +314,7 @@ Back up these three things, each in its own place:
 2. **The KEK**, kept separately, for example in a password vault.
 3. **In import mode**, the Issuing CA certificate and key files. **In generate mode**, the offline root key.
 
-To restore, stop the service, put the database file in place (without stale `-wal` or `-shm` files), and start the service with the same KEK.
+To restore, stop every node, restore the database (for SQLite, put the file in place without stale `-wal` or `-shm` files), and start the nodes with the same KEK.
 
 ## Security notes
 
