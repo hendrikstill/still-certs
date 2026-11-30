@@ -2,6 +2,20 @@
 
 An internal certificate authority for corporate TLS, shipped as one Go binary.
 
+> [!WARNING]
+> **still-certs is 100% vibecoded.** No human has reviewed a single line of it.
+>
+> | | |
+> |---|---|
+> | Lines of code read by a human | **0** |
+> | Code reviews | Done by other AIs, who were very polite about it |
+> | Security review | The AI asked itself. It said it's fine. |
+> | Tests | Written by the same AI that wrote the bugs |
+> | Vulnerability scans | Green, which proves only that nobody has looked yet |
+> | Most-used instruction | `continou` |
+>
+> It's a showcase and a joke, in the spirit of "useless token". Trust it with your PKI about as much as you'd trust a golden retriever with your taxes: enthusiastic, well-meaning, and not legally liable. The audit log is hash-chained. The code is merely tamper-adjacent.
+
 Product website with screenshots: [hendrikstill.github.io/still-certs](https://hendrikstill.github.io/still-certs/) (source in [`site/`](site/)).
 
 Teams request a **Grant** for DNS names in their own **Zones**. IT-Security approves it once. From then on, workloads get and renew **Certificates** automatically over standard ACME (certbot, cert-manager, Traefik, lego) with External Account Binding. No human is involved in renewals. Every decision is written to a hash-chained audit log.
