@@ -20,4 +20,6 @@ export RPM_SIGNING_KEY_FILE=${RPM_SIGNING_KEY_FILE:-}
 CGO_ENABLED=0 GOOS=linux go build -trimpath -buildvcs=false \
   -ldflags "-w -X github.com/hendrikstill/still-certs/internal/version.Version=$version" \
   -o "$binary" ./cmd/still-certs
-go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0 package -f packaging/rpm/nfpm.yaml -p rpm -t dist/
+# nfpm must run on the build host, not the target architecture.
+GOARCH=$(go env GOHOSTARCH) GOBIN="$PWD/dist/tools" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
+dist/tools/nfpm package -f packaging/rpm/nfpm.yaml -p rpm -t dist/
