@@ -10,6 +10,10 @@
 </head>
 <body>
 
+<div class="vibe-bar">
+  <div class="wrap"><b>Heads-up:</b> still-certs is 100% vibecoded. No human has reviewed a single line of it. <a href="#fine-print">Read the fine print</a> before trusting it with your PKI. Or your lunch order.</div>
+</div>
+
 <header class="top">
   <div class="wrap">
     <a class="brand" href="#">
@@ -22,6 +26,7 @@
       <a href="#security">Security</a>
       <a href="#deploy">Deployment</a>
       <a href="#faq">FAQ</a>
+      <a href="#fine-print">Fine print</a>
       <a class="btn small primary" href="#start">Get started</a>
     </nav>
   </div>
@@ -43,6 +48,7 @@
       <li><b>0</b> manual renewals</li>
       <li><b>1</b> approval per application</li>
       <li><b>100%</b> of decisions audited</li>
+      <li><b>0</b> lines read by a human</li>
     </ul>
     <a class="zoom hero-shot" href="screenshots/grants.png"><img class="shot" src="screenshots/grants.png" alt="The still-certs console showing a Team's Grants" width="1440" height="900"></a>
   </div>
@@ -250,7 +256,30 @@
     <details><summary>Which clients and platforms are supported?</summary><p>Any ACME client with External Account Binding. We document certbot, lego, cert-manager and Traefik, which cover VMs, containers and Kubernetes clusters.</p></details>
     <details><summary>How does it fit our change and approval process?</summary><p>Requests carry ticket keys that link to your ticket system, and webhooks can feed events into chat or ITSM tools. Approvals happen once per Grant, not per certificate.</p></details>
     <details><summary>Is it highly available?</summary><p>Yes. Run several nodes against PostgreSQL or CockroachDB. For evaluation, a single node with an embedded SQLite file is enough.</p></details>
+    <details><summary>Should we run this in production?</summary><p>Look, it has a tamper-evident audit log, serializable transactions and a hardened systemd unit. It also has never been read by a person. We recommend running it in production the way you'd let a golden retriever do your taxes: it's enthusiastic, it's surprisingly good, and you should absolutely check its work.</p></details>
     <details><summary>What does it cost?</summary><p>still-certs is open source. There are no per-certificate or per-node fees.</p></details>
+  </div>
+</section>
+
+<section id="fine-print" class="vibe">
+  <div class="wrap">
+    <div class="vibe-card">
+      <div class="vibe-stamp">Certified<br><b>0</b><br>human reviews</div>
+      <div>
+        <div class="kicker">The fine print</div>
+        <h2>Built entirely on vibes</h2>
+        <p>still-certs is a showcase, and a bit of a joke. Every line was written by an AI, prompted by a human whose most-used instruction was <q>continou</q>. The spec, the tests, the ADRs, the screenshots, the sales pitch you just fell for, and this very disclaimer: all generated. Nobody with a pulse has reviewed the code.</p>
+        <ul class="vibe-facts">
+          <li><span>Lines of code reviewed by humans</span><b>0</b></li>
+          <li><span>Code reviews performed</span><b>Several, by other AIs</b></li>
+          <li><span>Security review</span><b>The AI asked itself. It said it's fine.</b></li>
+          <li><span>Tests</span><b>Written by the same AI that wrote the bugs</b></li>
+          <li><span>Vulnerability scans</span><b>Green, which proves only that nobody has looked yet</b></li>
+          <li><span>Sales pitch accuracy</span><b>Enthusiastic</b></li>
+        </ul>
+        <p class="vibe-small">The audit log is tamper-evident. The code is merely tamper-adjacent. If you run a real CA on this, the expired certificate that ruins your weekend will be the least of your problems.</p>
+      </div>
+    </div>
   </div>
 </section>
 
@@ -275,7 +304,7 @@
 
 <footer>
   <div class="wrap">
-    <span>still-certs · internal PKI for enterprise IT</span>
+    <span>still-certs · internal PKI for enterprise IT · vibecoded with love, reviewed by nobody</span>
     <a href="https://github.com/hendrikstill/still-certs">github.com/hendrikstill/still-certs</a>
   </div>
 </footer>
