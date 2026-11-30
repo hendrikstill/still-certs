@@ -1,0 +1,42 @@
+# RPM for RHEL 9/10 and Fedora, built by packaging/rpm/build.sh. build.sh sets the ${...} variables.
+name: still-certs
+arch: ${GOARCH}
+platform: linux
+version: ${RPM_VERSION}
+version_schema: none
+release: "1"
+maintainer: Hendrik Still <374528+hendrikstill@users.noreply.github.com>
+homepage: https://github.com/hendrikstill/still-certs
+description: |
+  Internal certificate authority with an ACME server, approval workflow for
+  name sets, and a tamper-evident audit log. One static binary.
+
+contents:
+  - src: dist/build/still-certs
+    dst: /usr/bin/still-certs
+    file_info: { mode: 0755 }
+  - src: packaging/rpm/still-certs.service
+    dst: /usr/lib/systemd/system/still-certs.service
+    file_info: { mode: 0644 }
+  - dst: /etc/still-certs
+    type: dir
+    file_info: { mode: 0750, owner: root, group: still-certs }
+  - src: deploy/config.example.yaml
+    dst: /etc/still-certs/config.yaml
+    type: config|noreplace
+    file_info: { mode: 0640, owner: root, group: still-certs }
+  - src: docs/operator-guide.md
+    dst: /usr/share/doc/still-certs/operator-guide.md
+    type: doc
+    file_info: { mode: 0644 }
+
+scripts:
+  preinstall: packaging/rpm/scripts/preinstall.sh
+  postinstall: packaging/rpm/scripts/postinstall.sh
+  preremove: packaging/rpm/scripts/preremove.sh
+  postremove: packaging/rpm/scripts/postremove.sh
+
+rpm:
+  summary: Internal CA with ACME, approvals and a tamper-evident audit log
+  signature:
+    key_file: ${RPM_SIGNING_KEY_FILE}

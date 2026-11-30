@@ -34,13 +34,53 @@ All state lives in one database: PostgreSQL or CockroachDB in production, so sev
 - An OIDC provider: Keycloak or Entra ID.
 - Optionally, an SMTP relay for e-mail.
 
-## Build
+## Install
+
+### RPM (RHEL 9/10, Fedora)
+
+Download the RPM for your architecture from the [GitHub release](https://github.com/hendrikstill/still-certs/releases) and check it against `SHA256SUMS` and the build provenance:
+
+```sh
+gh attestation verify still-certs-1.2.3-1.x86_64.rpm --repo hendrikstill/still-certs
+sudo dnf install ./still-certs-1.2.3-1.x86_64.rpm
+```
+
+The package installs:
+
+| Path | |
+|---|---|
+| `/usr/bin/still-certs` | The binary |
+| `/etc/still-certs/config.yaml` | The example configuration, `root:still-certs 0640`. Upgrades keep your edits. |
+| `/usr/lib/systemd/system/still-certs.service` | The hardened unit shown in [systemd](#systemd) |
+| `/usr/share/doc/still-certs/operator-guide.md` | This guide |
+
+It also creates the system user and group `still-certs`. The service is not enabled. Upgrades restart it if it is running; removal stops and disables it but keeps `/etc/still-certs` edits and `/var/lib/still-certs`.
+
+### Container image
+
+```sh
+podman pull ghcr.io/hendrikstill/still-certs:1.2.3
+gh attestation verify oci://ghcr.io/hendrikstill/still-certs:1.2.3 --repo hendrikstill/still-certs
+```
+
+The image holds only the static binary on `distroless/static`: CA certificates and a passwd file, no shell, no package manager. It runs as UID 65532 and works with a read-only root filesystem and no capabilities. It reads `/etc/still-certs/config.yaml`; mount the configuration there. For SQLite, mount a volume at `/var/lib/still-certs`.
+
+```sh
+podman run -d --name still-certs --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  -p 8080:8080 -e STILL_CERTS_KEK -e STILL_CERTS_DATABASE_URL \
+  -v ./config.yaml:/etc/still-certs/config.yaml:ro,Z \
+  ghcr.io/hendrikstill/still-certs:1.2.3
+```
+
+Tags: `1.2.3` and `1.2` for releases, `edge` for the latest `master`, `sha-<commit>` for every published build. Every image carries an SBOM and provenance attestation.
+
+### From source
 
 ```sh
 go build -o still-certs ./cmd/still-certs
 ```
 
-To stamp a release version, add `-ldflags "-X github.com/hendrikstill/still-certs/internal/version.Version=v1.2.3"`. Without it, the version is the git commit the binary was built from, with `-dirty` for uncommitted changes, or `dev` under `go run`. `still-certs version` prints it, the server logs it at startup, and the console shows it at the bottom of the sidebar.
+To stamp a release version, add `-ldflags "-X github.com/hendrikstill/still-certs/internal/version.Version=v1.2.3"`. Without it, the version is the git commit the binary was built from, with `-dirty` for uncommitted changes, or `dev` under `go run`. `still-certs version` prints it, the server logs it at startup, and the console shows it at the bottom of the sidebar. `packaging/rpm/build.sh v1.2.3 amd64` builds the RPM into `dist/`, and `podman build -f Containerfile --build-arg VERSION=v1.2.3 .` builds the image.
 
 ## Run
 
@@ -54,24 +94,62 @@ STILL_CERTS_KEK=... still-certs serve -config /etc/still-certs/config.yaml
 
 ### systemd
 
+The RPM installs this unit. It reads the KEK from an encrypted systemd credential and, optionally, environment variables such as `STILL_CERTS_DATABASE_URL` from `/etc/still-certs/still-certs.env`. `systemd-analyze security still-certs` rates it 1.2 (OK).
+
+```sh
+head -c32 /dev/urandom | base64 > kek.b64
+sudo systemd-creds encrypt --name=kek kek.b64 /etc/still-certs/kek.cred   # then store kek.b64 in your vault and delete it
+sudo systemctl enable --now still-certs
+```
+
 ```ini
-# /etc/systemd/system/still-certs.service
+# /usr/lib/systemd/system/still-certs.service
 [Unit]
 Description=still-certs internal CA
+Documentation=file:///usr/share/doc/still-certs/operator-guide.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
+Type=exec
 User=still-certs
+Group=still-certs
 # KEK from systemd-creds: systemd-creds encrypt --name=kek kek.b64 /etc/still-certs/kek.cred
 LoadCredentialEncrypted=kek:/etc/still-certs/kek.cred
-ExecStart=/bin/sh -c 'STILL_CERTS_KEK=$(cat "$CREDENTIALS_DIRECTORY/kek") exec /usr/local/bin/still-certs serve -config /etc/still-certs/config.yaml'
-StateDirectory=still-certs
+# Optional, mode 0640: STILL_CERTS_DATABASE_URL=postgres://...
+EnvironmentFile=-/etc/still-certs/still-certs.env
+ExecStart=/bin/sh -c 'STILL_CERTS_KEK=$$(cat "$${CREDENTIALS_DIRECTORY}/kek") exec /usr/bin/still-certs serve -config /etc/still-certs/config.yaml'
 Restart=on-failure
+StateDirectory=still-certs
+StateDirectoryMode=0750
+UMask=0077
+
+# Hardening: no privileges, read-only system, network only via IP and Unix sockets.
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
 
 [Install]
 WantedBy=multi-user.target

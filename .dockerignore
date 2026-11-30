@@ -1,0 +1,7 @@
+# Allowlist: only what the build needs enters the context, so local keys and databases never do.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+**/*_test.go

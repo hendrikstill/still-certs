@@ -44,6 +44,8 @@ cp deploy/config.example.yaml config.yaml                   # edit externalURL, 
 ./still-certs serve -config config.yaml
 ```
 
+Releases ship as RPMs for RHEL 9/10 and Fedora (x86_64, aarch64) and as a multi-arch container image, `ghcr.io/hendrikstill/still-certs`; see [Install](docs/operator-guide.md#install).
+
 To try it on your laptop without an identity provider, follow [Local setup](docs/local-setup.md).
 
 For a first real installation, use `ca.mode: generate` with `ca.rootKeyOut` pointing to a writable path. Open `externalURL` in the browser and sign in.
@@ -76,6 +78,15 @@ tools/dbtest/run.sh                    # sqlite postgres cockroach; PODMAN=docke
 ```
 
 Development helpers live in `tools/`: `devoidc` (an OIDC issuer with a user picker), `devtls` (an HTTPS front-end) and `devseed` (example data). See [Local setup](docs/local-setup.md).
+
+### Packages and CI
+
+```sh
+packaging/rpm/build.sh v1.2.3 amd64                 # RPM into dist/
+podman build -f Containerfile --build-arg VERSION=v1.2.3 -t still-certs .
+```
+
+`.github/workflows/build.yml` builds both on every push and pull request and scans them: govulncheck for the Go code and standard library, Trivy for dependencies, secrets, misconfigurations, the binaries and the image, and dependency review on pull requests. Fixable HIGH or CRITICAL findings fail the build. A weekly run rescans for new vulnerabilities. Pushes to `master` publish the image as `:edge`, `v*` tags publish the image, the RPMs, an SBOM and build provenance attestations as a GitHub release. Dependabot keeps Go modules, actions and the digest-pinned base images current.
 
 ### Website
 

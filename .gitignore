@@ -4,3 +4,5 @@
 .scratch/
 /deploy/local/data/
 node_modules/
+/dist/
+.lego/
